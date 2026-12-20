@@ -20,8 +20,9 @@
 | `moss_activation_offload` | `true`（随 `gradient_checkpointing`） | 用 `torch.autograd.graph.save_on_cpu` 把每层 checkpoint 输入卸载到 pinned CPU；CUDA 实测前向逐位一致、梯度差 ≤1e-5 |
 | `moss_empty_cache_interval` | NF4 `1`，BF16 `50` | 每 N 个优化步清一次 allocator 缓存；`gc.collect()` 仍固定每 50 步，避免逐 step 全堆扫描 |
 | `moss_attention_backend` | `cudnn`（训练页可直接选择；不可用时启动期回退 `sdpa`） | `cudnn` 走 PyTorch cuDNN attention；1024² 25 步实测 **8.1 vs 11.1 s/it**，与 mem-efficient SDPA 的注意力输出差 **max 4.88e-4 / mean 6.4e-6**。显式 `sdpa` 保持官方数值路径；`xformers` 仍可选（需安装 xformers，仅 CUDA）但无收益；未知值直接报错。`flash` 为可选后端；训练环境安装器会按 CUDA 通道 + 已安装 torch + Python 标签自动选择并校验（SHA256）逐组合预编译轮子（cu124/126/128/130/132、cp310–cp314；cu118/cu121 无构建则跳过），仅 CUDA、fp16/bf16：1024² 25 步端到端 265→261 s、稳态 8.0→7.8 s/it，但 reserved 多约 180 MiB，故不作默认；缺失或探测失败时启动期回退 `cudnn`，再失败回退 `sdpa` |
+| `moss_forward_mode` | `sequential` | `sequential` 逐样本串行；`batched` 一次前向处理整批，变长文本用 padding mask 屏蔽。两者在测试覆盖的变长文本、梯度检查点与 `fp32_residual` 下数值等价。block swap 激活且 `batch_size>1` 时 sequential 不兼容，训练入口自动切换 batched 并打印 `[WARN]`（直接调用模型会抛 `ValueError`）。batched 变长 mask 下 `cudnn`/`sdpa` 走选定 SDPA 内核；`flash`/`xformers` 不支持任意 mask，回退 SDPA 并告警一次。非法值 Python 回退 sequential，UI/Main 拒绝 |
 
-NF4 下 block swap 实测净负收益（1024² 20 步：swap8 比 swap0 多约 1.0 GiB reserved、慢 0.4 s/it；768² reserved 多约 0.9 GiB），推荐 `[network] moss_blocks_to_swap = 0`。
+NF4 block swap 的 Params4bit CUDA 交换复用 GPU 槽位与 pinned CPU 槽位，但只覆盖 `weight.data`，`quant_state` 仍逐次搬运；pinned 槽位随模块保留，模块驻留 GPU 时其中是旧副本。槽位复用前的 1024² 20 步实测为净负收益（swap8 比 swap0 多约 1.0 GiB reserved、慢 0.4 s/it；768² reserved 多约 0.9 GiB）；复用后的全模型显存/速度尚无落库基准，暂仍推荐 `[network] moss_blocks_to_swap = 0`。
 
 ## MOSS Clean-end 噪声调度（`[training]` 段）
 

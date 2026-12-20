@@ -4,15 +4,18 @@
 覆盖边界：2 层微小模型（dim 64）；变长文本掩码必须与裁剪后文本等价；梯度
 检查点在训练态与普通前向数值一致；skip_layers 确实跳过主 block；非法输入
 报错而不是静默广播；可选 cuDNN / flash-attn / xformers 注意力后端的名称校验与数值接近 SDPA；
+batched 与 sequential 在变长文本、checkpoint 和 fp32_residual 下数值等价；block swap
+配合 sequential 拒绝 batch>1；masked attention 遵循 cudnn/sdpa，flash/xformers 显式回退；
 fp16 训练下文本块的归一化输出不得被 BF16 checkpoint 权重提升为 fp32。
-测试约束：CPU、无 CUDA、无真实权重；所有随机量固定种子。
+测试约束：CPU、无真实权重；所有随机量固定种子，CUDA 用例在无卡时跳过。
 """
 
 import os
 import sys
 import types
 import unittest
-from unittest.mock import patch
+import warnings
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -346,6 +349,126 @@ class MossFp16FixTest(unittest.TestCase):
         fixed.float().sum().backward()
         self.assertIsNotNone(x.grad)
         self.assertTrue(bool(torch.isfinite(x.grad).all()))
+
+
+class MossForwardModeTest(unittest.TestCase):
+    """前向模式契约：默认 sequential、batched 等价、swap 组合校验与 masked 后端路由。"""
+
+    def tearDown(self):
+        from moss_mmdit import configure_attention_backend, configure_forward_mode, configure_fp16_fix
+
+        configure_forward_mode("sequential")
+        configure_attention_backend("sdpa")
+        configure_fp16_fix("none")
+
+    def _variable_inputs(self):
+        hidden = torch.randn(3, 8, 4, 4)
+        timestep = torch.tensor([0.2, 0.5, 0.8])
+        context = torch.randn(3, 5, 32)
+        mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1], [1, 0, 0, 0, 0]], dtype=torch.bool)
+        return hidden, timestep, context, mask
+
+    def test_configure_forward_mode_validates_and_normalizes(self):
+        from moss_mmdit import configure_forward_mode
+
+        self.assertEqual(configure_forward_mode("Batched"), "batched")
+        self.assertEqual(configure_forward_mode("sequential"), "sequential")
+        with self.assertRaises(ValueError):
+            configure_forward_mode("parallel")
+
+    def test_batched_matches_sequential_for_variable_text_lengths(self):
+        from moss_mmdit import configure_forward_mode
+
+        torch.manual_seed(11)
+        model = tiny_moss_model(num_layers=2).eval()
+        hidden, timestep, context, mask = self._variable_inputs()
+        with torch.no_grad():
+            configure_forward_mode("sequential")
+            expected = model(hidden, timestep, context, mask, return_dict=False)[0]
+            configure_forward_mode("batched")
+            actual = model(hidden, timestep, context, mask, return_dict=False)[0]
+        self.assertTrue(bool(torch.isfinite(actual).all()))
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    def test_batched_checkpoint_and_fp32_residual_match_sequential(self):
+        from moss_mmdit import configure_forward_mode, configure_fp16_fix
+
+        torch.manual_seed(12)
+        hidden, timestep, context, mask = self._variable_inputs()
+        for fix in ("none", "fp32_residual"):
+            with self.subTest(fp16_fix=fix):
+                configure_fp16_fix(fix)
+                model = tiny_moss_model(num_layers=2).train()
+                model.enable_gradient_checkpointing()
+                configure_forward_mode("sequential")
+                seq_input = hidden.clone().requires_grad_(True)
+                seq_output = model(seq_input, timestep, context, mask, return_dict=False)[0]
+                seq_output.square().mean().backward()
+                configure_forward_mode("batched")
+                batch_input = hidden.clone().requires_grad_(True)
+                batch_output = model(batch_input, timestep, context, mask, return_dict=False)[0]
+                batch_output.square().mean().backward()
+                torch.testing.assert_close(batch_output, seq_output, rtol=1e-5, atol=1e-5)
+                self.assertIsNotNone(seq_input.grad)
+                self.assertIsNotNone(batch_input.grad)
+                torch.testing.assert_close(batch_input.grad, seq_input.grad, rtol=1e-5, atol=1e-5)
+
+    def test_sequential_rejects_batch_with_block_swap(self):
+        from moss_mmdit import configure_forward_mode
+
+        model = tiny_moss_model(num_layers=4).eval()
+        model.blocks_to_swap = 1
+        hidden, timestep, context, mask = self._variable_inputs()
+        configure_forward_mode("sequential")
+        with self.assertRaisesRegex(ValueError, "batched"):
+            model(hidden, timestep, context, mask, return_dict=False)
+
+    def test_masked_cudnn_matches_sdpa_and_uses_cudnn_kernel(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA 不可用")
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        from moss_mmdit import _attention, configure_attention_backend
+
+        torch.manual_seed(13)
+        batch, length, heads, head_dim = 2, 64, 24, 128
+        q = torch.randn(batch, length, heads * head_dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        rope = torch.randn(1, length, head_dim, device="cuda", dtype=torch.bfloat16)
+        mask = torch.ones(batch, 1, 1, length, device="cuda", dtype=torch.bool)
+        mask[1, :, :, 40:] = False
+        configure_attention_backend("sdpa")
+        expected = _attention(q, k, v, rope, heads, attn_mask=mask)
+        configure_attention_backend("cudnn")
+        with patch("moss_mmdit.sdpa_kernel", wraps=sdpa_kernel) as spy:
+            actual = _attention(q, k, v, rope, heads, attn_mask=mask)
+        self.assertIn(SDPBackend.CUDNN_ATTENTION, [call.args[0] for call in spy.call_args_list if call.args])
+        self.assertTrue(bool(torch.isfinite(actual).all()))
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    def test_masked_flash_and_xformers_fallback_to_sdpa_with_warning(self):
+        from moss_mmdit import _attention
+
+        torch.manual_seed(14)
+        q = torch.randn(2, 16, 2 * 16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        rope = torch.randn(1, 16, 16)
+        mask = torch.ones(2, 1, 1, 16, dtype=torch.bool)
+        mask[1, :, :, 8:] = False
+        with patch("moss_mmdit._ATTENTION_BACKEND", "sdpa"):
+            expected = _attention(q, k, v, rope, 2, attn_mask=mask)
+        for backend, attr in (("flash", "_FLASH_ATTN_FUNC"), ("xformers", "_XFORMERS_MEMORY_EFFICIENT")):
+            with self.subTest(backend=backend):
+                sentinel = MagicMock(side_effect=AssertionError(f"{backend} 不应接收 padding mask"))
+                with patch("moss_mmdit._ATTENTION_BACKEND", backend), patch(f"moss_mmdit.{attr}", sentinel), patch("moss_mmdit._MASK_FALLBACK_WARNED", set()):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        actual = _attention(q, k, v, rope, 2, attn_mask=mask)
+                sentinel.assert_not_called()
+                self.assertTrue(any("回退 sdpa" in str(item.message) for item in caught))
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
 class MossAttentionBackendTest(unittest.TestCase):

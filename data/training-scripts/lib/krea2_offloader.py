@@ -8,6 +8,8 @@ prepare_block_devices_before_forward / wait_for_block / submit_move_blocks /
 set_forward_only 组织前向与轮换（与 krea2_mmdit.forward 相同契约）。
 副作用：移动模块权重（GPU↔CPU）、注册 backward hooks、线程池异步搬运；每条
 offloader 复用同一条 CUDA 搬运流，避免 caching allocator 按流分池导致预留上涨。
+CUDA 配对交换的 Params4bit 复用 pinned CPU 槽位与 GPU 槽位（只覆盖 weight.data，
+quant_state 仍逐次搬运）；pinned 槽位随模块保留，模块驻留 GPU 时其内容是旧副本。
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -61,14 +63,38 @@ def _store_registered_weight(module: nn.Module, weight: torch.Tensor) -> None:
     module._parameters["weight"] = cast(nn.Parameter, weight)
 
 
+def _get_or_alloc_nf4_cpu_buffer(module: nn.Module, template: torch.Tensor) -> torch.Tensor:
+    """为 Params4bit 复用单份 pinned CPU 槽位；模块驻留 GPU 时该槽位仍保留旧副本。"""
+    buf = getattr(module, "_nf4_pinned_cpu_buf", None)
+    if isinstance(buf, torch.Tensor) and buf.shape == template.shape and buf.dtype == template.dtype and buf.device.type == "cpu":
+        return buf
+    buf = torch.empty(template.shape, dtype=template.dtype, device="cpu", pin_memory=True)
+    module._nf4_pinned_cpu_buf = buf
+    return buf
+
+
+def _can_reuse_nf4_slot(cpu_weight: torch.Tensor, cuda_weight: torch.Tensor, device: torch.device) -> bool:
+    """只有 GPU→CPU 与 CPU→GPU 的同形状 Params4bit 配对才复用 weight.data 槽位。"""
+    return (
+        is_params4bit_weight(cpu_weight)
+        and is_params4bit_weight(cuda_weight)
+        and getattr(cpu_weight, "quant_state", None) is not None
+        and getattr(cuda_weight, "quant_state", None) is not None
+        and cpu_weight.data.device.type == device.type
+        and cuda_weight.data.device.type == "cpu"
+        and cpu_weight.data.shape == cuda_weight.data.shape
+        and cpu_weight.data.dtype == cuda_weight.data.dtype
+    )
+
+
 def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, layer_to_cuda: nn.Module, stream=None):
-    """cuda 版块权重交换：bf16 路径逐字保留；Params4bit 走整体赋值（带 quant_state）。
+    """cuda 版块权重交换：配对 Params4bit 复用 GPU 槽位与 pinned CPU 槽位，其余走原搬运。
 
     stream 由调用方复用；缺省时临时创建一条，兼容直接调用。
     """
     assert layer_to_cpu.__class__ == layer_to_cuda.__class__
 
-    weight_swap_jobs: list[tuple[nn.Module, nn.Module, torch.Tensor, torch.Tensor]] = []
+    weight_swap_jobs: list[tuple[nn.Module, nn.Module, torch.Tensor, torch.Tensor, bool]] = []
 
     modules_to_cpu = {k: v for k, v in layer_to_cpu.named_modules()}
     for module_to_cuda_name, module_to_cuda in layer_to_cuda.named_modules():
@@ -81,7 +107,8 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
         module_to_cpu = modules_to_cpu.get(module_to_cuda_name, None)
         cpu_weight = _registered_weight(module_to_cpu) if module_to_cpu is not None else None
         if module_to_cpu is not None and cpu_weight is not None and cpu_weight.shape == weight.shape:
-            weight_swap_jobs.append((module_to_cpu, module_to_cuda, cpu_weight.data, weight.data))
+            reuse_nf4 = _can_reuse_nf4_slot(cpu_weight, weight, device)
+            weight_swap_jobs.append((module_to_cpu, module_to_cuda, cpu_weight.data, weight.data, reuse_nf4))
         elif weight.data.device.type != device.type:
             if is_params4bit_weight(weight):
                 _store_registered_weight(module_to_cuda, weight.to(device))
@@ -94,15 +121,21 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
         stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
         # cuda to cpu:换出块自身的权重搬到 CPU。
-        # 参照实现语义:cuda_data_view 是换出块(module_to_cpu)的原 GPU 权重,
-        # 保持换出块继续持有自己的权重;曾写成 module_to_cuda.weight.data 是
-        # 把换入块的权重写进换出块槽位,第二步起权重错乱。
-        for module_to_cpu, _module_to_cuda, cuda_data_view, _cpu_data_view in weight_swap_jobs:
+        # Params4bit 配对路径复用预分配 pinned CPU 槽位并保留 gpu_slot 供换入块原地回填。
+        for module_to_cpu, _module_to_cuda, cuda_data_view, _cpu_data_view, reuse_nf4 in weight_swap_jobs:
             cpu_weight = _registered_weight(module_to_cpu)
             if cpu_weight is None:
                 continue
-            if is_params4bit_weight(cpu_weight):
-                # Params4bit:自搬(带 quant_state 整体迁移),不能只换 .data
+            if reuse_nf4:
+                cpu_buf = _get_or_alloc_nf4_cpu_buffer(module_to_cpu, cuda_data_view)
+                cuda_data_view.record_stream(stream)
+                cpu_buf.copy_(cuda_data_view, non_blocking=True)
+                qs = cpu_weight.quant_state
+                qs.to("cpu")
+                cpu_weight.data = cpu_buf
+                cpu_weight.quant_state = qs
+            elif is_params4bit_weight(cpu_weight):
+                # 非配对/形状不匹配回退:自搬(带 quant_state 整体迁移)
                 _store_registered_weight(module_to_cpu, cpu_weight.to("cpu"))
             else:
                 cuda_data_view.record_stream(stream)
@@ -110,13 +143,18 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
 
         stream.synchronize()
 
-        # cpu to cuda:换入块的 GPU 缓冲复用(copy_ 回填),Params4bit 自搬上卡。
-        # 注意源必须是换入块自己的权重(module_to_cuda),曾误取 module_to_cpu。
-        for _module_to_cpu, module_to_cuda, cuda_data_view, _cpu_data_view in weight_swap_jobs:
+        # cpu to cuda:换入块原地复用换出块的 GPU 槽位(copy_ 回填),避免每次 swap 新申请显存。
+        for _module_to_cpu, module_to_cuda, cuda_data_view, cpu_data_view, reuse_nf4 in weight_swap_jobs:
             cuda_weight = _registered_weight(module_to_cuda)
             if cuda_weight is None:
                 continue
-            if is_params4bit_weight(cuda_weight):
+            if reuse_nf4:
+                cuda_data_view.copy_(cpu_data_view, non_blocking=True)
+                qs = cuda_weight.quant_state
+                qs.to(device)
+                cuda_weight.data = cuda_data_view
+                cuda_weight.quant_state = qs
+            elif is_params4bit_weight(cuda_weight):
                 _store_registered_weight(module_to_cuda, cuda_weight.to(device))
             else:
                 cuda_data_view.copy_(cuda_weight.data, non_blocking=True)

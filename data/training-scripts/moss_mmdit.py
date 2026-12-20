@@ -13,7 +13,9 @@
 `lib.krea2_offloader`（复用既有 Params4bit 搬运合同）。
 副作用：启用 block swap 时创建后台搬运线程池；梯度检查点仅在 `training=True`
 且显式开启时生效；显式开启激活卸载后，checkpoint 输入会经 pinned CPU 往返；
-显式切换到 cuDNN / flash-attn / xformers 后注意力数值与官方 SDPA 路径存在硬件相关差异。
+显式切换到 cuDNN / flash-attn / xformers 后注意力数值与官方 SDPA 路径存在硬件相关差异；
+batched 变长样本的 padding mask 在 cudnn/sdpa 下由 SDPA 处理，flash/xformers 不支持时
+回退 SDPA 并告警一次；block swap 与 sequential 前向仅兼容 batch=1。
 fp16 训练强制启用 fp32_residual 修复（bf16 可选开关）：residual 流全程 fp32，
 norm 输出再降到计算精度；它不缩放权重或激活，LoRA 导出与未启用修复的底模保持同一参数化。
 改动上游数值路径会破坏与官方权重的一致性，评审时按契约处理。
@@ -21,6 +23,7 @@ norm 输出再降到计算精度；它不缩放权重或激活，LoRA 导出与�
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional
 
 import torch
@@ -84,6 +87,18 @@ _XFORMERS_MEMORY_EFFICIENT = None
 _FLASH_ATTN_FUNC = None
 _FP16_FIX = "none"
 _FP16_FIX_MODES = ("none", "fp32_residual")
+_FORWARD_MODE = "sequential"
+_FORWARD_MODES = ("sequential", "batched")
+
+
+def configure_forward_mode(mode: str) -> str:
+    """配置多样本前向模式：sequential（逐样本串行，省显存，8 GiB 默认）或 batched（真 batch 并行）。"""
+    global _FORWARD_MODE
+    normalized = str(mode).strip().lower()
+    if normalized not in _FORWARD_MODES:
+        raise ValueError(f"未知前向模式: {mode!r}（支持 {' / '.join(_FORWARD_MODES)}）")
+    _FORWARD_MODE = normalized
+    return normalized
 
 
 def configure_fp16_fix(mode: str) -> str:
@@ -145,23 +160,42 @@ def configure_attention_backend(name: str) -> str:
     raise ValueError(f"未知注意力后端: {name!r}（支持 sdpa / cudnn / flash / xformers）")
 
 
-def _attention(q, k, v, rope, heads):
-    """多头注意力；默认 SDPA，可选 cuDNN / flash-attn / xformers。"""
+_MASK_FALLBACK_WARNED: set[str] = set()
+
+
+def _warn_masked_backend_fallback(backend: str) -> None:
+    """flash/xformers 不支持任意 padding mask 时只告警一次，避免逐层刷屏。"""
+    if backend not in _MASK_FALLBACK_WARNED:
+        _MASK_FALLBACK_WARNED.add(backend)
+        warnings.warn(f"注意力后端 {backend} 不支持变长 padding mask，batched 变长样本回退 sdpa", RuntimeWarning, stacklevel=3)
+
+
+def _sdpa_attention(q, k, v, attn_mask: Optional[torch.Tensor] = None):
+    """按选定 SDPA 后端执行注意力，变长 mask 同样遵循 cudnn/sdpa 选择。"""
+    qh = q.to(v.dtype).transpose(1, 2)
+    kh = k.to(v.dtype).transpose(1, 2)
+    vh = v.transpose(1, 2)
+    if _ATTENTION_BACKEND == "cudnn":
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            return F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_mask)
+    if attn_mask is not None and _ATTENTION_BACKEND in ("flash", "xformers"):
+        _warn_masked_backend_fallback(_ATTENTION_BACKEND)
+    return F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_mask)
+
+
+def _attention(q, k, v, rope, heads, attn_mask: Optional[torch.Tensor] = None):
+    """多头注意力；无 mask 时走选定快路径，带 padding mask 时遵循 cudnn/sdpa。"""
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
     q = _rotate(q.reshape(shape), rope)
     k = _rotate(k.reshape(shape), rope)
     v = v.reshape(shape)
-    if _XFORMERS_MEMORY_EFFICIENT is not None:
+    if attn_mask is None and _XFORMERS_MEMORY_EFFICIENT is not None:
         # xformers 使用 [B, L, H, D]，正好是旋转后的布局，无需转置。
-        out = _XFORMERS_MEMORY_EFFICIENT(q.to(v.dtype), k.to(v.dtype), v)
-    elif _FLASH_ATTN_FUNC is not None:
+        return _XFORMERS_MEMORY_EFFICIENT(q.to(v.dtype), k.to(v.dtype), v).flatten(2)
+    if attn_mask is None and _FLASH_ATTN_FUNC is not None:
         # flash-attn 同样使用 [B, L, H, D]；无因果掩码，与 MOSS 双向注意力一致。
-        out = _FLASH_ATTN_FUNC(q.to(v.dtype), k.to(v.dtype), v, causal=False)
-    elif _ATTENTION_BACKEND == "cudnn":
-        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-            out = F.scaled_dot_product_attention(q.to(v.dtype).transpose(1, 2), k.to(v.dtype).transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
-    else:
-        out = F.scaled_dot_product_attention(q.to(v.dtype).transpose(1, 2), k.to(v.dtype).transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+        return _FLASH_ATTN_FUNC(q.to(v.dtype), k.to(v.dtype), v, causal=False).flatten(2)
+    out = _sdpa_attention(q, k, v, attn_mask).transpose(1, 2)
     return out.flatten(2)
 
 
@@ -178,7 +212,7 @@ class _TextBlock(nn.Module):
         self.ffn_gate, self.ffn_up = nn.Linear(dim, ffn_dim), nn.Linear(dim, ffn_dim)
         self.ffn_down = nn.Linear(ffn_dim, dim)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         # fp32_residual：文本残差流不留在 fp16，避免逐层累加把文本分支推到 inf。
         if _FP16_FIX == "fp32_residual":
             x = x.float()
@@ -189,7 +223,8 @@ class _TextBlock(nn.Module):
         q, k, v = self.qkv(self.norm1(x).to(dtype)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj(_attention(q, k, v, rope, self.heads))
+        attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
+        x = x + self.proj(attn_out)
         y = self.norm2(x).to(dtype)
         return x + self.ffn_down(_situ(self.ffn_up(y), self.ffn_gate(y)))
 
@@ -202,10 +237,10 @@ class _TextProjection(nn.Module):
         self.proj = nn.Linear(text_dim, dim)
         self.blocks = nn.ModuleList([_TextBlock(dim, ffn_dim, heads) for _ in range(2)])
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.proj(x.to(_weight_dtype(self.proj)))
         for block in self.blocks:
-            x = block(x, rope)
+            x = block(x, rope, attn_mask=attn_mask)
         return x
 
 
@@ -221,7 +256,7 @@ class _Block(nn.Module):
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, modulation: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: torch.Tensor, modulation: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         # fp32_residual：主 block 的残差流同样保持在 fp32；norm 输出再降到计算精度。
         if _FP16_FIX == "fp32_residual":
             x = x.float()
@@ -231,7 +266,9 @@ class _Block(nn.Module):
         y = y.to(dtype)
         q = self.q_norm(self.proj["q"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj["k"](y).unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj["o"](_attention(q, k, self.proj["v"](y), rope, self.heads)) * gate_a[:, None]
+        v = self.proj["v"](y)
+        attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
+        x = x + self.proj["o"](attn_out) * gate_a[:, None]
         y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
         hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
         return x + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
@@ -275,6 +312,27 @@ class _RoPE(nn.Module):
         text[:, 1] = torch.arange(text_length, device=device)
         phase = torch.cat((image, text), 0).unsqueeze(-1) * self.bands
         return torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0)
+
+    def forward_batch(self, height: int, width: int, valid_lengths: list[int], max_text_length: int, device) -> torch.Tensor:
+        """为变长文本批生成 [B, H*W + max_text_length, D] RoPE。
+
+        每张图的图像 token f 坐标保持为各自的有效文本长度 n_i（而非 padding 后的 max_n），
+        确保与单样本 forward 数学等价；padding 位置由 attention mask 屏蔽。
+        """
+        if self.bands.dtype != torch.float32:
+            self.bands = self._default_bands(device)
+        batch = len(valid_lengths)
+        h, w = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij")
+        h_flat = h.flatten().float() - (height - 1) / 2
+        w_flat = w.flatten().float() - (width - 1) / 2
+        video_len = height * width
+        f_coords = torch.tensor(valid_lengths, device=device, dtype=torch.float32)[:, None].expand(batch, video_len)
+        zeros = torch.zeros_like(f_coords)
+        image = torch.stack((zeros, f_coords, h_flat[None, :].expand(batch, video_len), w_flat[None, :].expand(batch, video_len)), dim=-1)
+        text = torch.zeros(batch, max_text_length, 4, device=device, dtype=torch.float32)
+        text[:, :, 1] = torch.arange(max_text_length, device=device, dtype=torch.float32)[None, :]
+        phase = torch.cat((image, text), dim=1).unsqueeze(-1) * self.bands
+        return torch.cat((phase.sin(), phase.cos()), dim=-2).flatten(-2)
 
 
 class MOSSImageTransformer(ModelMixin, ConfigMixin):
@@ -418,37 +476,94 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         time = self.time_embedding(embedding.to(self.time_embedding[0].weight.dtype)).float()
         mod = self.shared_block_modulation(time.to(self.shared_block_modulation.weight.dtype)).view(batch, 6, -1)
         head = self.video_head_modulation(time.to(self.video_head_modulation.weight.dtype)).view(batch, 2, -1)
-        outputs = []
-        for index in range(batch):
-            context = encoder_hidden_states[index : index + 1, mask[index].bool()]
-            if context.shape[1] == 0:
-                raise ValueError("Each sample needs at least one valid text token.")
-            video = hidden_states[index : index + 1].flatten(2).transpose(1, 2)
-            video = self.video_embedder(video.to(self.video_embedder.weight.dtype).contiguous())
-            rope = self.rope(height, width, context.shape[1], hidden_states.device).to(video.dtype)
-            text = self.text_embedder(context, rope[:, height * width :])
-            x = torch.cat((video, text), 1)
-            if _FP16_FIX == "fp32_residual":
-                x = x.float()
-            modulation = mod[index : index + 1]
-            for layer_index, layer in enumerate(self.layers):
-                if layer_index in skip_layers:
-                    continue
-                if self.blocks_to_swap:
-                    self.offloader.wait_for_block(layer_index)
-                if self.gradient_checkpointing and self.training:
-                    if self.activation_offload:
-                        with torch.autograd.graph.save_on_cpu(pin_memory=self.activation_offload_pin_memory):
+        video_len = height * width
+        if batch > 1 and self.blocks_to_swap and _FORWARD_MODE == "sequential":
+            raise ValueError("MOSS block swap 与 sequential 前向不兼容 batch>1，请改用 moss_forward_mode='batched' 或 batch_size=1")
+        if batch == 1 or _FORWARD_MODE == "sequential":
+            outputs = []
+            for index in range(batch):
+                context = encoder_hidden_states[index : index + 1, mask[index].bool()]
+                if context.shape[1] == 0:
+                    raise ValueError("Each sample needs at least one valid text token.")
+                video = hidden_states[index : index + 1].flatten(2).transpose(1, 2)
+                video = self.video_embedder(video.to(self.video_embedder.weight.dtype).contiguous())
+                rope = self.rope(height, width, context.shape[1], hidden_states.device).to(video.dtype)
+                text = self.text_embedder(context, rope[:, video_len:])
+                x = torch.cat((video, text), 1)
+                if _FP16_FIX == "fp32_residual":
+                    x = x.float()
+                modulation = mod[index : index + 1]
+                for layer_index, layer in enumerate(self.layers):
+                    if layer_index in skip_layers:
+                        continue
+                    if self.blocks_to_swap:
+                        self.offloader.wait_for_block(layer_index)
+                    if self.gradient_checkpointing and self.training:
+                        if self.activation_offload:
+                            with torch.autograd.graph.save_on_cpu(pin_memory=self.activation_offload_pin_memory):
+                                x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, use_reentrant=False)
+                        else:
                             x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, use_reentrant=False)
                     else:
-                        x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, use_reentrant=False)
+                        x = layer(x, rope, modulation)
+                    if self.blocks_to_swap:
+                        self.offloader.submit_move_blocks(self.layers, layer_index)
+                x = self.final_norm_video(x[:, :video_len].to(self.final_norm_video.weight.dtype))
+                x = x * (1 + head[index : index + 1, 1, None]) + head[index : index + 1, 0, None]
+                x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
+                outputs.append(x.transpose(1, 2).reshape(1, -1, height, width))
+            sample = torch.cat(outputs)
+            return Transformer2DModelOutput(sample=sample) if return_dict else (sample,)
+
+        valid_lengths: list[int] = []
+        valid_parts: list[torch.Tensor] = []
+        for index in range(batch):
+            part = encoder_hidden_states[index, mask[index].bool()]
+            if part.shape[0] == 0:
+                raise ValueError("Each sample needs at least one valid text token.")
+            valid_lengths.append(int(part.shape[0]))
+            valid_parts.append(part)
+        max_n = max(valid_lengths)
+        context = torch.zeros(batch, max_n, encoder_hidden_states.shape[-1], device=encoder_hidden_states.device, dtype=encoder_hidden_states.dtype)
+        for index, part in enumerate(valid_parts):
+            context[index, : part.shape[0]] = part
+        has_padding = any(length != max_n for length in valid_lengths)
+        if has_padding:
+            text_bool = torch.zeros(batch, max_n, device=hidden_states.device, dtype=torch.bool)
+            for index, length in enumerate(valid_lengths):
+                text_bool[index, :length] = True
+            text_mask: Optional[torch.Tensor] = text_bool[:, None, None, :]
+            full_bool = torch.ones(batch, video_len + max_n, device=hidden_states.device, dtype=torch.bool)
+            full_bool[:, video_len:] = text_bool
+            full_mask: Optional[torch.Tensor] = full_bool[:, None, None, :]
+        else:
+            text_mask = None
+            full_mask = None
+        video = hidden_states.flatten(2).transpose(1, 2)
+        video = self.video_embedder(video.to(self.video_embedder.weight.dtype).contiguous())
+        rope = self.rope.forward_batch(height, width, valid_lengths, max_n, hidden_states.device).to(video.dtype)
+        text = self.text_embedder(context, rope[:, video_len:], attn_mask=text_mask)
+        x = torch.cat((video, text), 1)
+        if _FP16_FIX == "fp32_residual":
+            x = x.float()
+        modulation = mod
+        for layer_index, layer in enumerate(self.layers):
+            if layer_index in skip_layers:
+                continue
+            if self.blocks_to_swap:
+                self.offloader.wait_for_block(layer_index)
+            if self.gradient_checkpointing and self.training:
+                if self.activation_offload:
+                    with torch.autograd.graph.save_on_cpu(pin_memory=self.activation_offload_pin_memory):
+                        x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, full_mask, use_reentrant=False)
                 else:
-                    x = layer(x, rope, modulation)
-                if self.blocks_to_swap:
-                    self.offloader.submit_move_blocks(self.layers, layer_index)
-            x = self.final_norm_video(x[:, : height * width].to(self.final_norm_video.weight.dtype))
-            x = x * (1 + head[index : index + 1, 1, None]) + head[index : index + 1, 0, None]
-            x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
-            outputs.append(x.transpose(1, 2).reshape(1, -1, height, width))
-        sample = torch.cat(outputs)
+                    x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, full_mask, use_reentrant=False)
+            else:
+                x = layer(x, rope, modulation, attn_mask=full_mask)
+            if self.blocks_to_swap:
+                self.offloader.submit_move_blocks(self.layers, layer_index)
+        x = self.final_norm_video(x[:, :video_len].to(self.final_norm_video.weight.dtype))
+        x = x * (1 + head[:, 1, None]) + head[:, 0, None]
+        x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
+        sample = x.transpose(1, 2).reshape(batch, -1, height, width)
         return Transformer2DModelOutput(sample=sample) if return_dict else (sample,)

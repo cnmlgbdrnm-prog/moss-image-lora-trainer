@@ -475,6 +475,20 @@ def _build_training_plan(
     )
 
 
+def _resolve_moss_forward_mode(training_cfg: dict, blocks_to_swap: int, batch_size: int) -> tuple[str, list[str]]:
+    """归一 moss_forward_mode；swap 激活且 batch>1 时把不兼容的 sequential 自动升级为 batched。"""
+    raw = training_cfg.get("moss_forward_mode", "sequential")
+    mode = str(raw if raw is not None else "sequential").strip().lower()
+    warnings_out: list[str] = []
+    if mode not in ("sequential", "batched"):
+        warnings_out.append(f"[WARN] moss_forward_mode 非法值 {raw!r}，回退 sequential")
+        mode = "sequential"
+    if mode == "sequential" and blocks_to_swap > 0 and batch_size > 1:
+        warnings_out.append(f"[WARN] MOSS block swap ({blocks_to_swap}) 与 batch_size={batch_size} 不兼容 sequential，自动切换 batched")
+        mode = "batched"
+    return mode, warnings_out
+
+
 def _network_device_placement(blocks_to_swap: int) -> list[bool]:
     """accelerator.prepare 的 device placement：swap 激活时 network 不得搬设备。"""
     return [int(blocks_to_swap) <= 0, True, True, True]
@@ -743,12 +757,18 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
         network.to(device=device, dtype=dtype)
     network.apply_lora_dtype(lora_dtype)
     log_moss_lora_scan(network)
-    from moss_mmdit import configure_attention_backend, configure_fp16_fix
+    from moss_mmdit import configure_attention_backend, configure_forward_mode, configure_fp16_fix
 
     use_fp32_residual = mixed_precision == "fp16" or (mixed_precision == "bf16" and residual_cfg.fp32_residual_in_bf16)
     fp16_fix = configure_fp16_fix("fp32_residual" if use_fp32_residual else "none")
     if fp16_fix != "none":
         print(f"[INFO] MOSS 残差精度 ({mixed_precision}): {fp16_fix}（residual 流 fp32）", flush=True)
+
+    forward_mode_text, forward_mode_warnings = _resolve_moss_forward_mode(training_cfg, blocks_to_swap, int(dataset_cfg.get("batch_size", 1) or 1))
+    for line in forward_mode_warnings:
+        print(line, flush=True)
+    forward_mode = configure_forward_mode(forward_mode_text)
+    print(f"[INFO] MOSS 前向模式: {forward_mode}", flush=True)
 
     default_attention_backend = "cudnn"
     requested_attention_backend = str(training_cfg.get("moss_attention_backend", default_attention_backend) or default_attention_backend)

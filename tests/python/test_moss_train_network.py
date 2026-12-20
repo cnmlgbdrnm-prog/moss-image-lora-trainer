@@ -156,6 +156,20 @@ class EntryHelperTest(unittest.TestCase):
         self.assertEqual(entry._network_device_placement(0), [True, True, True, True])
         self.assertEqual(entry._network_device_placement(8), [False, True, True, True])
 
+    def test_resolve_moss_forward_mode_auto_upgrades_swap_batch_combo(self):
+        self.assertEqual(entry._resolve_moss_forward_mode({}, 0, 3), ("sequential", []))
+        self.assertEqual(entry._resolve_moss_forward_mode({"moss_forward_mode": "batched"}, 8, 1), ("batched", []))
+        self.assertEqual(entry._resolve_moss_forward_mode({"moss_forward_mode": "sequential"}, 8, 1), ("sequential", []))
+        mode, warnings_out = entry._resolve_moss_forward_mode({"moss_forward_mode": "sequential"}, 8, 3)
+        self.assertEqual(mode, "batched")
+        self.assertEqual(len(warnings_out), 1)
+        self.assertIn("自动切换 batched", warnings_out[0])
+        mode, warnings_out = entry._resolve_moss_forward_mode({"moss_forward_mode": "parallel"}, 8, 3)
+        self.assertEqual(mode, "batched")
+        self.assertEqual(len(warnings_out), 2)
+        self.assertIn("非法值", warnings_out[0])
+        self.assertIn("自动切换 batched", warnings_out[1])
+
     def test_runtime_numeric_overrides_validate(self):
         cfg = {"sample_steps": "12", "seed": 7, "sample_guidance_scale": "4.5", "sample_every_n_steps": True}
         self.assertEqual(entry._runtime_int(cfg, "sample_steps", 20, minimum=1), 12)
