@@ -1076,7 +1076,8 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
     print(
         f"[INFO] sigma schedule: mode={sigma_schedule_cfg.mode}, "
         f"min={sigma_schedule_cfg.clean_end_min}, max={sigma_schedule_cfg.clean_end_max}, "
-        f"breathe={sigma_schedule_cfg.breathe_enabled}",
+        f"breathe={sigma_schedule_cfg.breathe_enabled}, "
+        f"cycle_epochs={sigma_schedule_cfg.clean_end_cycle_epochs}",
         flush=True,
     )
     effective_batch = batch_size * gradient_accum_steps * max(1, int(accelerator.num_processes))
@@ -1163,6 +1164,8 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
                             total_steps,
                             sigma_schedule_cfg.clean_end_min,
                             sigma_schedule_cfg.clean_end_max,
+                            cycle_epochs=sigma_schedule_cfg.clean_end_cycle_epochs,
+                            max_epochs=max_epochs,
                             breathe_enabled=sigma_schedule_cfg.breathe_enabled,
                             effective_batch=effective_batch,
                             bias=adaptive_state.bias if adaptive_state is not None else 0.0,

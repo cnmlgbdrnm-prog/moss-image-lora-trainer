@@ -82,7 +82,7 @@ TOML 顶层按段读取：`[model]`、`[dataset]`、`[training]`、`[network]`�
 | `save_every_n_steps` / `save_every_n_epochs` | `0` / `0` | 触发权重 + 状态 sidecar 保存 |
 | `save_last_n_steps` / `save_last_n_epochs` | `0` / `0` | 按名称前缀清理旧 checkpoint |
 | `save_precision` | `bf16` | 导出权重精度；`.alpha` 恒为 fp32 |
-| `moss_sigma_schedule` 等 4 键 | `native` 等 | 见 06 |
+| `moss_sigma_schedule` 等 5 键 | `native` 等 | 见 06（`moss_clean_end_cycle_epochs` 默认 2，0 回旧单次曲线） |
 | `moss_fp32_residual_in_bf16`、`moss_residual_telemetry_interval` | `false`、`50` | 见 07 |
 | `max_text_length` | `512` | 文本截断与缓存指纹输入；必须为正 |
 | `moss_enable_thinking` | `true` | 写入 Qwen chat template 与文本缓存指纹 |

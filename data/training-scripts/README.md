@@ -28,12 +28,13 @@ NF4 block swap 的 Params4bit CUDA 交换复用 GPU 槽位与 pinned CPU 槽位�
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按优化器进度四段推进低噪声目标占比（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段）；`auto_adaptive` 在其上叠加 ±0.08 限幅的 loss 分桶偏置（实验性；偏置只在抬升期与精修主期生效，结构期与收尾冷却保持曲线本身）。非法值打印 `[WARN]` 回退 `native` |
+| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按 `moss_clean_end_cycle_epochs` 循环推进四阶段（默认每 2 个 epoch 一轮：结构 10% 固定 min → 抬升 15% 余弦到 max → 精修 55% 固定 max → 冷却 20% 余弦回 min）；`cycle_epochs=0` 回退单次四段旧曲线（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段，冷却到 `0.28`）；`auto_adaptive` 在其上叠加 ±0.08 限幅的 loss 分桶偏置（实验性；偏置只在抬升期与精修主期生效，结构期与收尾冷却保持曲线本身）。非法值打印 `[WARN]` 回退 `native` |
 | `moss_clean_end_min` | `0.12` | 结构期低噪声目标占比；非数值/非有限回退默认，夹取到 `[0.11, 0.48]` |
 | `moss_clean_end_max` | `0.38` | 精修期低噪声目标占比；同上夹取，`min > max` 自动互换 |
-| `moss_clean_end_breathe` | `true` | 精修主期周期回拉（`period=max(20, 15% total_steps)`、`len=max(4, 4%)`，门槛 `total_steps>=150` 或 `total_steps*effective_batch>=1200`） |
+| `moss_clean_end_cycle_epochs` | `2` | 自动进度循环周期（epoch），整数 `0..100`；`0` = 关闭循环回退单次四段旧曲线；单轮步数按 `round(total_steps * cycle_epochs / max_epochs)` 换算；非整数回退默认，越界夹取并告警 |
+| `moss_clean_end_breathe` | `true` | 精修主期周期回拉（`period=max(20, 15% 窗口步数)`、`len=max(4, 4%)`，门槛 `total_steps>=150` 或 `total_steps*effective_batch>=1200`；循环模式下窗口步数为单轮步数） |
 
-低噪声分量用 Kumaraswamy(1.8, 1.4) 映射到 `[0.02, 0.50]`，按闭式概率 `q=(r_target-0.1079)/(1-0.1079)` 替换原生样本，最外层仍只叠加一次 1% uniform。调度与训练日志每 `max(50, total_steps//10)` 步及每个 epoch 结束打印 `[MOSS sigma] step=... target=... actual=... L_clean=... L_noisy=...`；分桶 loss 取乘 weighting 之前的逐样本未加权值，非有限样本丢弃。训练页「噪声调度（Clean-end）」默认选 `native`，切到自动模式后才展示占比与呼吸回拉。
+低噪声分量用 Kumaraswamy(1.8, 1.4) 映射到 `[0.02, 0.50]`，按闭式概率 `q=(r_target-0.1079)/(1-0.1079)` 替换原生样本，最外层仍只叠加一次 1% uniform。调度与训练日志每 `max(50, total_steps//10)` 步及每个 epoch 结束打印 `[MOSS sigma] step=... target=... actual=... L_clean=... L_noisy=...`；分桶 loss 取乘 weighting 之前的逐样本未加权值，非有限样本丢弃。训练页「噪声调度（Clean-end）」默认选 `native`，切到自动模式后才展示占比、循环周期与呼吸回拉；启动日志 `[INFO] sigma schedule` 同步打印 `cycle_epochs`。
 
 ## MOSS 残差稳定性（`[training]` 段）
 

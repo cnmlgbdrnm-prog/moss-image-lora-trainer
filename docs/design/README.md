@@ -83,7 +83,7 @@ FLUX.2 VAE ─────►│ latent 缓存：VAE encode → BN → 2×2 patc
 | [03 显存守卫、NF4 加载与 Block Swap](03-vram-nf4-and-swap.md) | NF4 流式加载、8 GiB 预算、降级、红线、激活卸载、block swap 与槽位复用 | `lib/moss_nf4.py`、`lib/moss_vram_guard.py`、`lib/moss_offload.py`、`lib/krea2_offloader.py` |
 | [04 LoRA 算法与分层训练](04-lora-algorithms-and-layered.md) | PEFT/LyCORIS、目标拓扑、DoRA/NF4 限制、锁层/倍率/rank/alpha、优化器 | `lib/moss_lora.py`、`lib/moss_support.py`、`lib/optimizer.py` |
 | [05 前向模式、注意力与数值精度](05-attention-and-forward-modes.md) | sequential/batched、变长 mask、RoPE、sdpa/cudnn/flash/xformers、fp32 残差修复 | `moss_mmdit.py`、`lib/moss_support.py` |
-| [06 动态 Clean-end 噪声调度](moss-dynamic-clean-end-design.md) | native/auto_progress/auto_adaptive、四段曲线、呼吸回拉、窗口偏置、日志 | `lib/moss_sigma_schedule.py` |
+| [06 动态 Clean-end 噪声调度](moss-dynamic-clean-end-design.md) | native/auto_progress/auto_adaptive、按 epoch 循环四阶段曲线（0 回旧单次曲线）、呼吸回拉、窗口偏置、日志 | `lib/moss_sigma_schedule.py` |
 | [07 残差稳定性与遥测](moss-residual-stability-design.md) | BF16 fp32_residual、42 层统计、相对中位数热力图、Top-3 日志 | `lib/moss_residual_telemetry.py` |
 | [08 预览采样与指标日志](08-preview-sampling-and-metrics.md) | 提示词行内参数、V2 时间表、CFG、实时配置、日志格式、速度口径 | `lib/moss_sampling.py`、`lib/metrics.py` |
 | [09 Checkpoint 与精确续训](09-checkpoint-and-resume.md) | 权重/状态命名、schema v2 sidecar、游标/布局/RNG/采样器恢复、安全拒绝 | `lib/saver.py`、`lib/resume.py`、`moss_train_network.py` |

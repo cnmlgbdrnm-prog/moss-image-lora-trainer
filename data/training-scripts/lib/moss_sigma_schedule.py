@@ -1,7 +1,7 @@
 """MOSS-Image 训练噪声调度 — sigma 混合采样、Clean-end 进度曲线、自适应限幅与日志统计。
 
 职责：集中实现截断 logit-normal + 1% uniform 的基础 sigma 采样、Clean-end 低噪声分量混合、
-training 配置解析与回退、四段进度目标曲线、呼吸回拉、auto_adaptive 翻滚窗口和日志行格式化。
+training 配置解析与回退、四段进度目标曲线与按 epoch 循环曲线、呼吸回拉、auto_adaptive 翻滚窗口和日志行格式化。
 输入输出：batch 大小/设备/随机数生成器/可选目标占比 → sigma 张量；training 配置 →
 `MossSigmaScheduleConfig`；步数/总步数与用户区间 → 目标占比与呼吸状态；逐样本 loss/sigma →
 自适应 bias 与窗口统计；日志字段 → "[MOSS sigma]" 摘要行。
@@ -35,6 +35,12 @@ MOSS_CLEAN_END_DEFAULT_MAX = 0.38
 MOSS_CLEAN_END_COOL_SHARE = 0.28
 MOSS_CLEAN_END_BREATHE_SHARE = 0.15
 MOSS_CLEAN_END_SHORT_TRAIN_STEPS = 200
+MOSS_CLEAN_END_CYCLE_EPOCHS_DEFAULT = 2
+MOSS_CLEAN_END_CYCLE_EPOCHS_MAX = 100
+# 单轮循环内占比：结构 10% → 抬升 15% → 精修 55% → 冷却 20%，冷却回到 r_min 衔接下一轮。
+MOSS_CLEAN_END_CYCLE_STRUCTURE_END = 0.10
+MOSS_CLEAN_END_CYCLE_RAMP_END = 0.25
+MOSS_CLEAN_END_CYCLE_DETAIL_END = 0.80
 MOSS_CLEAN_END_BREATHE_MIN_STEPS = 150
 MOSS_CLEAN_END_BREATHE_MIN_EXPOSURES = 1200
 MOSS_CLEAN_END_ADAPTIVE_WINDOW = 16
@@ -107,6 +113,7 @@ class MossSigmaScheduleConfig:
     clean_end_min: float = MOSS_CLEAN_END_DEFAULT_MIN
     clean_end_max: float = MOSS_CLEAN_END_DEFAULT_MAX
     breathe_enabled: bool = True
+    clean_end_cycle_epochs: int = MOSS_CLEAN_END_CYCLE_EPOCHS_DEFAULT
     warnings: tuple[str, ...] = ()
 
 
@@ -146,8 +153,30 @@ def _parse_schedule_bool(value, default: bool, name: str, warnings: list[str]) -
     return default
 
 
+def _parse_cycle_epochs(value, default: int, name: str, warnings: list[str]) -> int:
+    """解析循环 epoch 数：0 表示旧单次曲线；非整数回退默认，越界夹到 [0, 100]。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        warnings.append(f"[WARN] {name} 不是整数 {value!r}，回退 {default}")
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        warnings.append(f"[WARN] {name} 非整数 {value!r}，回退 {default}")
+        return default
+    if not math.isfinite(parsed) or not parsed.is_integer():
+        warnings.append(f"[WARN] {name} 非整数 {value!r}，回退 {default}")
+        return default
+    epochs = int(parsed)
+    clamped = min(MOSS_CLEAN_END_CYCLE_EPOCHS_MAX, max(0, epochs))
+    if clamped != epochs:
+        warnings.append(f"[WARN] {name}={epochs} 超出 [0, {MOSS_CLEAN_END_CYCLE_EPOCHS_MAX}]，已夹取到 {clamped}")
+    return clamped
+
+
 def parse_moss_sigma_schedule_config(training_cfg: object) -> MossSigmaScheduleConfig:
-    """从 training 配置段读取 4 个 Clean-end 调度键并归一化；非法值回退并记入 warnings。"""
+    """从 training 配置段读取 5 个 Clean-end 调度键并归一化；非法值回退并记入 warnings。"""
     cfg: dict[str, object] = {str(key): value for key, value in training_cfg.items()} if isinstance(training_cfg, dict) else {}
     warnings: list[str] = []
     raw_mode = cfg.get("moss_sigma_schedule", "native")
@@ -163,8 +192,14 @@ def parse_moss_sigma_schedule_config(training_cfg: object) -> MossSigmaScheduleC
         warnings.append(f"[WARN] moss_clean_end_min={clean_end_min} 大于 max={clean_end_max}，已互换")
         clean_end_min, clean_end_max = clean_end_max, clean_end_min
     breathe_enabled = _parse_schedule_bool(cfg.get("moss_clean_end_breathe"), True, "moss_clean_end_breathe", warnings)
+    cycle_epochs = _parse_cycle_epochs(cfg.get("moss_clean_end_cycle_epochs"), MOSS_CLEAN_END_CYCLE_EPOCHS_DEFAULT, "moss_clean_end_cycle_epochs", warnings)
     return MossSigmaScheduleConfig(
-        mode=mode, clean_end_min=clean_end_min, clean_end_max=clean_end_max, breathe_enabled=breathe_enabled, warnings=tuple(warnings)
+        mode=mode,
+        clean_end_min=clean_end_min,
+        clean_end_max=clean_end_max,
+        breathe_enabled=breathe_enabled,
+        clean_end_cycle_epochs=cycle_epochs,
+        warnings=tuple(warnings),
     )
 
 
@@ -183,13 +218,50 @@ def _cosine_schedule(p: float, p0: float, p1: float, r0: float, r1: float) -> fl
     return r0 + (r1 - r0) * (1.0 - math.cos(math.pi * u)) / 2.0
 
 
-def resolve_moss_clean_end_share(global_step: int, total_steps: int, clean_end_min: float, clean_end_max: float) -> float:
-    """四段主曲线的目标低噪声占比 r_base(p)，不含呼吸回拉与自适应偏置。"""
+def _resolve_cycle_position(global_step: int, total_steps: int, cycle_epochs: int, max_epochs: int) -> tuple[float, float, int, int]:
+    """返回 (全局进度, 当前循环内进度[0,1], 单循环步数, 循环内步号)。
+
+    cycle_epochs>0 时按 total_steps/max_epochs 换算单轮步数，轮内进度在每轮末尾归零；
+    max_epochs 缺省时把整段训练视为一轮，仅用于无 epoch 信息的直接调用。
+    """
     total = max(1, int(total_steps))
-    p = min(1.0, max(0.0, float(global_step) / total))
-    warmup_end, detail_start, detail_end = _schedule_boundaries(total)
+    step = max(0, int(global_step))
+    p_global = min(1.0, max(0.0, float(step) / total))
+    cycles = int(cycle_epochs)
+    epochs = int(max_epochs) if int(max_epochs) > 0 else cycles
+    cycle_steps = max(1, int(round(total * cycles / max(1, epochs))))
+    local_step = step % cycle_steps
+    p_local = min(1.0, local_step / float(cycle_steps))
+    return p_global, p_local, cycle_steps, local_step
+
+
+def _resolve_cycle_share(p_local: float, r_min: float, r_max: float) -> float:
+    """循环曲线：结构期 r_min → 余弦抬升 → 精修期 r_max → 余弦冷却回 r_min。"""
+    if p_local < MOSS_CLEAN_END_CYCLE_STRUCTURE_END:
+        return r_min
+    if p_local < MOSS_CLEAN_END_CYCLE_RAMP_END:
+        return _cosine_schedule(p_local, MOSS_CLEAN_END_CYCLE_STRUCTURE_END, MOSS_CLEAN_END_CYCLE_RAMP_END, r_min, r_max)
+    if p_local < MOSS_CLEAN_END_CYCLE_DETAIL_END:
+        return r_max
+    return _cosine_schedule(p_local, MOSS_CLEAN_END_CYCLE_DETAIL_END, 1.0, r_max, r_min)
+
+
+def resolve_moss_clean_end_share(
+    global_step: int, total_steps: int, clean_end_min: float, clean_end_max: float, *, cycle_epochs: int = 0, max_epochs: int = 0
+) -> float:
+    """主曲线的目标低噪声占比 r_base。
+
+    cycle_epochs>0（默认训练配置为 2）按 epoch 周期重复 10%/15%/55%/20% 四阶段；
+    cycle_epochs<=0 保留旧单次四段曲线（常规 0.30/0.55/0.90，短训 <200 步 0.15/0.35/0.90）。
+    """
+    total = max(1, int(total_steps))
     r_min = float(clean_end_min)
     r_max = float(clean_end_max)
+    if int(cycle_epochs) > 0:
+        _, p_local, _, _ = _resolve_cycle_position(global_step, total, int(cycle_epochs), max_epochs)
+        return _resolve_cycle_share(p_local, r_min, r_max)
+    p = min(1.0, max(0.0, float(global_step) / total))
+    warmup_end, detail_start, detail_end = _schedule_boundaries(total)
     r_cool = min(r_max, max(r_min, MOSS_CLEAN_END_COOL_SHARE))
     if p < warmup_end:
         return r_min
@@ -206,33 +278,46 @@ def resolve_step_clean_end(
     clean_end_min: float,
     clean_end_max: float,
     *,
+    cycle_epochs: int = 0,
+    max_epochs: int = 0,
     breathe_enabled: bool = False,
     effective_batch: float = 1.0,
     bias: float = 0.0,
 ) -> tuple[float, bool, float]:
-    """单步调度入口：返回 (target, breathe_active, p)。
+    """单步调度入口：返回 (target, breathe_active, 全局进度 p)。
 
-    breathe 仅在精修主期 [detail_start, detail_end) 且满足步数/看图量门槛时生效；
-    自适应偏置先夹到 ±0.08，只在抬升期与精修主期 [warmup_end, detail_end) 生效，
-    结构期与收尾冷却保持曲线本身；生效后加到基础目标再夹进用户 [r_min, r_max]。
+    循环模式（cycle_epochs>0）按每轮内进度判定结构/抬升/精修/冷却，旧模式按全局进度；
+    breathe 仅在精修主期且满足步数/看图量门槛时生效（循环模式按单轮步数计算周期）；
+    自适应偏置先夹到 ±0.08，只在抬升期与精修主期生效，结构期与冷却期保持曲线本身；
+    生效后加到基础目标再夹进用户 [r_min, r_max]。
     """
     total = max(1, int(total_steps))
     p = min(1.0, max(0.0, float(global_step) / total))
     r_min = float(clean_end_min)
     r_max = float(clean_end_max)
-    base = resolve_moss_clean_end_share(global_step, total, r_min, r_max)
-    warmup_end, detail_start, detail_end = _schedule_boundaries(total)
+    if int(cycle_epochs) > 0:
+        _, phase_p, window_steps, window_offset_step = _resolve_cycle_position(global_step, total, int(cycle_epochs), max_epochs)
+        base = _resolve_cycle_share(phase_p, r_min, r_max)
+        warmup_end = MOSS_CLEAN_END_CYCLE_STRUCTURE_END
+        detail_start = MOSS_CLEAN_END_CYCLE_RAMP_END
+        detail_end = MOSS_CLEAN_END_CYCLE_DETAIL_END
+    else:
+        base = resolve_moss_clean_end_share(global_step, total, r_min, r_max)
+        phase_p = p
+        window_steps = total
+        window_offset_step = int(global_step)
+        warmup_end, detail_start, detail_end = _schedule_boundaries(total)
     breathe_active = False
-    if breathe_enabled and detail_start <= p < detail_end:
+    if breathe_enabled and detail_start <= phase_p < detail_end:
         exposures_ok = total >= MOSS_CLEAN_END_BREATHE_MIN_STEPS or (total * float(effective_batch) >= MOSS_CLEAN_END_BREATHE_MIN_EXPOSURES)
         if exposures_ok:
-            period = max(20, int(total * 0.15))
-            length = max(4, int(total * 0.04))
-            offset = int(global_step) - int(detail_start * total)
+            period = max(20, int(window_steps * 0.15))
+            length = max(4, int(window_steps * 0.04))
+            offset = window_offset_step - int(detail_start * window_steps)
             if offset >= 0 and offset % period >= period - length:
                 base = min(r_max, max(r_min, MOSS_CLEAN_END_BREATHE_SHARE))
                 breathe_active = True
-    if warmup_end <= p < detail_end:
+    if warmup_end <= phase_p < detail_end:
         bounded_bias = min(MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, max(-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, float(bias)))
         target = min(r_max, max(r_min, base + bounded_bias))
     else:

@@ -4,7 +4,8 @@
 resolve_step_clean_end / parse_moss_sigma_schedule_config / MossAdaptiveCleanEndState /
 MossCleanEndTracker / format_moss_sigma_log。
 覆盖边界：clean_end_share 确定性、目标占比精度与下界、单次 1% uniform、None 与旧实现逐元素一致；
-四段曲线端点与中点、短训压缩、自定义 min/max 夹取；呼吸回拉的区间/门槛/周期；
+旧四段曲线端点与中点、短训压缩、自定义 min/max 夹取；按 epoch 循环曲线的四阶段比例、周期性、
+循环 epoch 配置解析（默认 2、0 回旧曲线、非整数回退、越界夹取）；呼吸回拉的区间/门槛/周期；
 自适应窗口 >=16 样本结算、首窗建基线、非有限丢弃、阈值方向、bias 硬限幅与先加后夹；
 bias 只在抬升/精修期生效、结构期与冷却期不泄漏；tracker actual 占比只统计有限样本；
 非法配置回退与告警；日志行字段与缺失桶 N/A。
@@ -101,7 +102,24 @@ class MossSigmaSamplingTest(unittest.TestCase):
 class MossSigmaScheduleConfigTest(unittest.TestCase):
     def test_defaults_when_missing(self):
         cfg = parse_moss_sigma_schedule_config({})
-        self.assertEqual(cfg, MossSigmaScheduleConfig(mode="native", clean_end_min=0.12, clean_end_max=0.38, breathe_enabled=True, warnings=()))
+        self.assertEqual(
+            cfg, MossSigmaScheduleConfig(mode="native", clean_end_min=0.12, clean_end_max=0.38, breathe_enabled=True, clean_end_cycle_epochs=2, warnings=())
+        )
+
+    def test_cycle_epochs_parse_clamp_and_fallback(self):
+        self.assertEqual(parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": 0}).clean_end_cycle_epochs, 0)
+        self.assertEqual(parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": 5}).clean_end_cycle_epochs, 5)
+        self.assertEqual(parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": "3"}).clean_end_cycle_epochs, 3)
+        for bad in (True, 3.5, "abc", float("nan"), float("inf")):
+            cfg = parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": bad})
+            self.assertEqual(cfg.clean_end_cycle_epochs, 2)
+            self.assertTrue(any("moss_clean_end_cycle_epochs" in line for line in cfg.warnings))
+        low = parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": -3})
+        self.assertEqual(low.clean_end_cycle_epochs, 0)
+        self.assertTrue(any("已夹取" in line for line in low.warnings))
+        high = parse_moss_sigma_schedule_config({"moss_clean_end_cycle_epochs": 999})
+        self.assertEqual(high.clean_end_cycle_epochs, 100)
+        self.assertTrue(any("已夹取" in line for line in high.warnings))
 
     def test_invalid_mode_warns_and_falls_back_native(self):
         cfg = parse_moss_sigma_schedule_config({"moss_sigma_schedule": "turbo"})
@@ -170,6 +188,32 @@ class MossSigmaCurveTest(unittest.TestCase):
             many_epochs = resolve_moss_clean_end_share(step, 500, 0.12, 0.38)
             self.assertEqual(one_epoch, many_epochs)
 
+    def test_cyclic_curve_four_phases_and_periodicity(self):
+        kwargs = {"cycle_epochs": 2, "max_epochs": 10}
+        # total=1000 / 10 epochs × 2 = 200 步一轮：结构 <20，抬升 20–50，精修 50–160，冷却 160–200。
+        self.assertAlmostEqual(resolve_moss_clean_end_share(0, 1000, 0.12, 0.38, **kwargs), 0.12)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(10, 1000, 0.12, 0.38, **kwargs), 0.12)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(19, 1000, 0.12, 0.38, **kwargs), 0.12)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(35, 1000, 0.12, 0.38, **kwargs), 0.25)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(50, 1000, 0.12, 0.38, **kwargs), 0.38)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(100, 1000, 0.12, 0.38, **kwargs), 0.38)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(159, 1000, 0.12, 0.38, **kwargs), 0.38)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(180, 1000, 0.12, 0.38, **kwargs), 0.25)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(200, 1000, 0.12, 0.38, **kwargs), 0.12)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(235, 1000, 0.12, 0.38, **kwargs), 0.25)
+        for step in (0, 10, 35, 50, 100, 159, 180):
+            self.assertAlmostEqual(
+                resolve_moss_clean_end_share(step, 1000, 0.12, 0.38, **kwargs), resolve_moss_clean_end_share(step + 200, 1000, 0.12, 0.38, **kwargs)
+            )
+
+    def test_cyclic_curve_custom_bounds_and_zero_reverts_to_legacy(self):
+        kwargs = {"cycle_epochs": 2, "max_epochs": 10}
+        self.assertAlmostEqual(resolve_moss_clean_end_share(35, 1000, 0.30, 0.40, **kwargs), 0.35)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(100, 1000, 0.30, 0.40, **kwargs), 0.40)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(180, 1000, 0.30, 0.40, **kwargs), 0.35)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(425, 1000, 0.12, 0.38, cycle_epochs=0, max_epochs=10), 0.25)
+        self.assertAlmostEqual(resolve_moss_clean_end_share(1000, 1000, 0.12, 0.38, cycle_epochs=0, max_epochs=10), 0.28)
+
 
 class MossSigmaStepAndBreatheTest(unittest.TestCase):
     def test_breathe_window_in_regular_detail_phase(self):
@@ -217,6 +261,31 @@ class MossSigmaStepAndBreatheTest(unittest.TestCase):
         # 结构期 base=r_min：负 bias 被用户下界夹回 0.12。
         target, _, _ = resolve_step_clean_end(10, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.08)
         self.assertAlmostEqual(target, 0.12)
+
+    def test_cyclic_breathe_uses_cycle_window(self):
+        kwargs = {"cycle_epochs": 2, "max_epochs": 10, "breathe_enabled": True, "effective_batch": 1}
+        # 单轮 200 步：detail 起始 50，period=30，length=8；offset 22..29 即局部步 72..79 触发。
+        target, breathe, _ = resolve_step_clean_end(71, 1000, 0.12, 0.38, **kwargs)
+        self.assertFalse(breathe)
+        self.assertAlmostEqual(target, 0.38)
+        target, breathe, _ = resolve_step_clean_end(72, 1000, 0.12, 0.38, **kwargs)
+        self.assertTrue(breathe)
+        self.assertAlmostEqual(target, 0.15)
+        _, breathe_next, _ = resolve_step_clean_end(272, 1000, 0.12, 0.38, **kwargs)
+        self.assertTrue(breathe_next)
+        _, breathe_outside, _ = resolve_step_clean_end(5, 1000, 0.12, 0.38, **kwargs)
+        self.assertFalse(breathe_outside)
+
+    def test_cyclic_bias_only_in_ramp_and_detail(self):
+        kwargs = {"cycle_epochs": 2, "max_epochs": 10, "breathe_enabled": False, "effective_batch": 1}
+        structure, _, _ = resolve_step_clean_end(10, 1000, 0.12, 0.38, bias=0.08, **kwargs)
+        self.assertAlmostEqual(structure, 0.12)
+        ramp, _, _ = resolve_step_clean_end(35, 1000, 0.12, 0.38, bias=0.08, **kwargs)
+        self.assertAlmostEqual(ramp, 0.33)
+        detail, _, _ = resolve_step_clean_end(100, 1000, 0.12, 0.38, bias=-0.08, **kwargs)
+        self.assertAlmostEqual(detail, 0.30)
+        cooldown, _, _ = resolve_step_clean_end(180, 1000, 0.12, 0.38, bias=0.08, **kwargs)
+        self.assertAlmostEqual(cooldown, 0.25)
 
     def test_bias_does_not_leak_into_warmup_or_cooldown(self):
         # 结构期固定 r_min：正 bias 不得把目标抬离 0.12。

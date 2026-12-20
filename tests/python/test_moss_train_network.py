@@ -567,6 +567,59 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
         self.assertIsNotNone(targets[0])
         self.assertEqual(targets[1], targets[0])
 
+    def test_cyclic_clean_end_schedule_propagates_for_both_auto_modes(self):
+        """auto_progress/auto_adaptive 均按 cycle_epochs 循环：1 epoch 一轮时 4 步目标交替 0.12/0.38。"""
+        for mode in ("auto_progress", "auto_adaptive"):
+            with self.subTest(mode=mode):
+                config = self._config(
+                    max_train_steps=4,
+                    max_train_epochs=2,
+                    moss_sigma_schedule=mode,
+                    moss_clean_end_min=0.12,
+                    moss_clean_end_max=0.38,
+                    moss_clean_end_breathe=False,
+                    moss_clean_end_cycle_epochs=1,
+                )
+                config["training"]["output_dir"] = os.path.join(self.root, f"out-{mode}")
+                targets = []
+                real_sample = entry.sample_moss_sigmas
+
+                def record_sample(*args, _targets=targets, _real_sample=real_sample, **kwargs):
+                    _targets.append(kwargs.get("clean_end_share"))
+                    return _real_sample(*args, **kwargs)
+
+                with patch.object(entry, "sample_moss_sigmas", side_effect=record_sample):
+                    output = self._run_train(config)
+                self.assertEqual(len(targets), 4)
+                for target, expected in zip(targets, (0.12, 0.38, 0.12, 0.38), strict=True):
+                    self.assertAlmostEqual(target, expected)
+                self.assertIn("cycle_epochs=1", output)
+
+    def test_clean_end_cycle_epochs_zero_keeps_legacy_curve(self):
+        """cycle_epochs=0 走旧单次四段曲线（短训 total=4 仍按 0.15/0.35/0.90 推进）。"""
+        config = self._config(
+            max_train_steps=4,
+            max_train_epochs=2,
+            moss_sigma_schedule="auto_progress",
+            moss_clean_end_min=0.12,
+            moss_clean_end_max=0.38,
+            moss_clean_end_breathe=False,
+            moss_clean_end_cycle_epochs=0,
+        )
+        targets = []
+        real_sample = entry.sample_moss_sigmas
+
+        def record_sample(*args, **kwargs):
+            targets.append(kwargs.get("clean_end_share"))
+            return real_sample(*args, **kwargs)
+
+        with patch.object(entry, "sample_moss_sigmas", side_effect=record_sample):
+            output = self._run_train(config)
+        self.assertEqual(len(targets), 4)
+        for target, expected in zip(targets, (0.12, 0.25, 0.38, 0.38), strict=True):
+            self.assertAlmostEqual(target, expected)
+        self.assertIn("cycle_epochs=0", output)
+
     def test_full_resume_rejects_changed_alpha_but_weights_only_allows_it(self):
         config = self._config(max_train_steps=1)
         self._run_train(config)
