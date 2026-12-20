@@ -103,7 +103,7 @@ $$u = \frac{p - p_0}{p_1 - p_0}, \quad r(p) = r_0 + (r_1 - r_0)\cdot \frac{1 - \
     - 否则 `bias` 不变
   - 结算后：更新 `prev_clean ← m_clean`, `prev_noisy ← m_noisy`，并将两桶当前窗口 `(sum, count)` **清零重置**。
 - **日志 EMA**：另维护 `L_clean_ema` / `L_noisy_ema`（`α = 0.95`），**按每个有限样本依次更新**（首样本直接赋值初始化，不做 0 起步冷偏置），对任意 `batch_size` / `grad_accum` 保持一致平滑尺度；**仅用于日志平滑展示**，不参与判据。
-- **夹取顺序与硬边界**（先加 `bias`，再夹到用户区间）：
+- **夹取顺序与硬边界**（先加 `bias`，再夹到用户区间；偏置只在抬升期与精修主期 `[warmup_end, detail_end)` 生效，结构期固定 `r_min` 与收尾冷却保持曲线本身）：
   - `bias = clamp(bias, -0.08, +0.08)`
   - `r_target = clamp(r_base + bias, r_min, r_max)`（`r_min` / `r_max` 已在解析阶段夹取至 `[0.11, 0.48]`，故同时满足用户边界与全局硬边界）
 - 断点续训时 `bias` 与窗口状态归零，从当前 `auto_progress` 基线平滑续接；`native` / `auto_progress` 的 sigma 抽样流随 checkpoint sidecar 的 `random_state`（`lib/saver.py:265` 保存，`moss_train_network.py:1156` 恢复）一并还原，续训可逐 bit 复现，只有 `auto_adaptive` 因 bias 归零会与打断前的原定轨迹略有差异。另注意小 batch 如 `bs=1` 下凑满 16 个 clean 样本约需 `~133` 步，窗口均值方差较大，`3pp / 5%` 阈值可能被随机波动触发，因此 UI 标注为“实验性”，A/B 优先用 `auto_progress`。
@@ -158,6 +158,8 @@ $$u = \frac{p - p_0}{p_1 - p_0}, \quad r(p) = r_0 + (r_1 - r_0)\cdot \frac{1 - \
 ```text
 [MOSS sigma] step=600/1000 epoch=1 p=0.600 mode=auto_progress target=0.380 actual=0.376 breathe=False bias=+0.000 L_clean=0.0412 L_noisy=0.0685
 ```
+
+`actual` 占比只统计 sigma 与未加权 loss 均为有限的样本；非有限样本同时不进分母和 clean 计数。
 
 > [!TIP]
 > 切到高 `clean_end` 后，总 loss 均值会因采样分布改变而上下漂移；看训练趋势时请以分桶指标 `L_clean` 和 `L_noisy` 为准。

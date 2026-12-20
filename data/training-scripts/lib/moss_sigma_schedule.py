@@ -213,14 +213,15 @@ def resolve_step_clean_end(
     """单步调度入口：返回 (target, breathe_active, p)。
 
     breathe 仅在精修主期 [detail_start, detail_end) 且满足步数/看图量门槛时生效；
-    自适应偏置先夹到 ±0.08，加到基础目标后再夹进用户 [r_min, r_max]。
+    自适应偏置先夹到 ±0.08，只在抬升期与精修主期 [warmup_end, detail_end) 生效，
+    结构期与收尾冷却保持曲线本身；生效后加到基础目标再夹进用户 [r_min, r_max]。
     """
     total = max(1, int(total_steps))
     p = min(1.0, max(0.0, float(global_step) / total))
     r_min = float(clean_end_min)
     r_max = float(clean_end_max)
     base = resolve_moss_clean_end_share(global_step, total, r_min, r_max)
-    _, detail_start, detail_end = _schedule_boundaries(total)
+    warmup_end, detail_start, detail_end = _schedule_boundaries(total)
     breathe_active = False
     if breathe_enabled and detail_start <= p < detail_end:
         exposures_ok = total >= MOSS_CLEAN_END_BREATHE_MIN_STEPS or (total * float(effective_batch) >= MOSS_CLEAN_END_BREATHE_MIN_EXPOSURES)
@@ -231,8 +232,11 @@ def resolve_step_clean_end(
             if offset >= 0 and offset % period >= period - length:
                 base = min(r_max, max(r_min, MOSS_CLEAN_END_BREATHE_SHARE))
                 breathe_active = True
-    bounded_bias = min(MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, max(-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, float(bias)))
-    target = min(r_max, max(r_min, base + bounded_bias))
+    if warmup_end <= p < detail_end:
+        bounded_bias = min(MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, max(-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, float(bias)))
+        target = min(r_max, max(r_min, base + bounded_bias))
+    else:
+        target = base
     return target, breathe_active, p
 
 
@@ -316,7 +320,7 @@ class MossAdaptiveCleanEndState:
 
 
 class MossCleanEndTracker:
-    """日志统计：actual 占比窗口 + 分桶 loss EMA（仅展示，不参与自适应判据）。"""
+    """日志统计：有限样本的 actual 占比窗口 + 分桶 loss EMA（仅展示，不参与自适应判据）。"""
 
     def __init__(self, adaptive_state: MossAdaptiveCleanEndState | None = None) -> None:
         self.adaptive_state = adaptive_state
@@ -342,8 +346,10 @@ class MossCleanEndTracker:
         loss_values = per_sample_loss.detach().to("cpu", torch.float64).reshape(-1)
         if int(sigma_values.numel()) != int(loss_values.numel()):
             raise ValueError("per_sample_loss 与 sigmas 的样本数必须一致")
-        self.window_samples += int(sigma_values.numel())
-        self.window_clean += int((sigma_values <= MOSS_CLEAN_END_CLEAN_THRESHOLD).sum().item())
+        finite_mask = torch.isfinite(sigma_values) & torch.isfinite(loss_values)
+        valid_sigmas = sigma_values[finite_mask]
+        self.window_samples += int(valid_sigmas.numel())
+        self.window_clean += int((valid_sigmas <= MOSS_CLEAN_END_CLEAN_THRESHOLD).sum().item())
         sigma_list = sigma_values.tolist()
         loss_list = loss_values.tolist()
         if self.adaptive_state is not None:

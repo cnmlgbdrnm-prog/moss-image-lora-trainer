@@ -6,6 +6,7 @@ MossCleanEndTracker / format_moss_sigma_log。
 覆盖边界：clean_end_share 确定性、目标占比精度与下界、单次 1% uniform、None 与旧实现逐元素一致；
 四段曲线端点与中点、短训压缩、自定义 min/max 夹取；呼吸回拉的区间/门槛/周期；
 自适应窗口 >=16 样本结算、首窗建基线、非有限丢弃、阈值方向、bias 硬限幅与先加后夹；
+bias 只在抬升/精修期生效、结构期与冷却期不泄漏；tracker actual 占比只统计有限样本；
 非法配置回退与告警；日志行字段与缺失桶 N/A。
 测试约束：仅 CPU、轻量张量、不加载真实权重。
 """
@@ -217,6 +218,22 @@ class MossSigmaStepAndBreatheTest(unittest.TestCase):
         target, _, _ = resolve_step_clean_end(10, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.08)
         self.assertAlmostEqual(target, 0.12)
 
+    def test_bias_does_not_leak_into_warmup_or_cooldown(self):
+        # 结构期固定 r_min：正 bias 不得把目标抬离 0.12。
+        warmup_target, _, _ = resolve_step_clean_end(10, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.08)
+        self.assertAlmostEqual(warmup_target, resolve_moss_clean_end_share(10, 1000, 0.12, 0.38))
+        self.assertAlmostEqual(warmup_target, 0.12)
+        # 升期仍允许正 bias 调整。
+        ramp_target, _, _ = resolve_step_clean_end(425, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.08)
+        self.assertAlmostEqual(ramp_target, 0.25 + 0.08)
+        # 收尾冷却保持余弦回落，不被正 bias 拉回 r_max。
+        cooldown_target, _, _ = resolve_step_clean_end(950, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.08)
+        self.assertAlmostEqual(cooldown_target, resolve_moss_clean_end_share(950, 1000, 0.12, 0.38))
+        self.assertAlmostEqual(cooldown_target, 0.33)
+        # 短训同样保留 warmup 边界。
+        short_warmup, _, _ = resolve_step_clean_end(10, 100, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.08)
+        self.assertAlmostEqual(short_warmup, 0.12)
+
 
 class MossAdaptiveStateTest(unittest.TestCase):
     @staticmethod
@@ -335,6 +352,16 @@ class MossCleanEndTrackerAndLogTest(unittest.TestCase):
         tracker.reset_window()
         self.assertEqual(tracker.actual_share(), 0.0)
         self.assertIsNotNone(tracker.ema_clean)
+
+    def test_tracker_actual_share_ignores_non_finite_samples(self):
+        tracker = MossCleanEndTracker()
+        sigmas = torch.tensor([0.2, float("nan"), 0.8, 0.3])
+        losses = torch.tensor([1.0, 1.0, 2.0, float("inf")])
+        tracker.record(sigmas, losses)
+        self.assertEqual(tracker.window_samples, 2)
+        self.assertAlmostEqual(tracker.actual_share(), 0.5)
+        self.assertEqual(tracker.ema_clean, 1.0)
+        self.assertEqual(tracker.ema_noisy, 2.0)
 
     def test_tracker_forwards_to_adaptive_state(self):
         state = MossAdaptiveCleanEndState()

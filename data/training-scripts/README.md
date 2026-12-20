@@ -28,7 +28,7 @@ NF4 block swap 的 Params4bit CUDA 交换复用 GPU 槽位与 pinned CPU 槽位�
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按优化器进度四段推进低噪声目标占比（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段）；`auto_adaptive` 在其上叠加 ±0.08 限幅的 loss 分桶偏置（实验性）。非法值打印 `[WARN]` 回退 `native` |
+| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按优化器进度四段推进低噪声目标占比（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段）；`auto_adaptive` 在其上叠加 ±0.08 限幅的 loss 分桶偏置（实验性；偏置只在抬升期与精修主期生效，结构期与收尾冷却保持曲线本身）。非法值打印 `[WARN]` 回退 `native` |
 | `moss_clean_end_min` | `0.12` | 结构期低噪声目标占比；非数值/非有限回退默认，夹取到 `[0.11, 0.48]` |
 | `moss_clean_end_max` | `0.38` | 精修期低噪声目标占比；同上夹取，`min > max` 自动互换 |
 | `moss_clean_end_breathe` | `true` | 精修主期周期回拉（`period=max(20, 15% total_steps)`、`len=max(4, 4%)`，门槛 `total_steps>=150` 或 `total_steps*effective_batch>=1200`） |
