@@ -39,7 +39,16 @@ python -m unittest discover -s tests/python -p "test_moss_*.py"
 
 ## 设计文档
 
-- [动态 Clean-end 噪声调度设计](docs/design/moss-dynamic-clean-end-design.md)
-- [残差通道稳定性与可观测性设计](docs/design/moss-residual-stability-design.md)
-- [低显存 LoRA 训练设计规格](docs/specs/2026-10-18-moss-image-lora-low-vram-design.md)
-- [42 层分层训练设计规格](docs/specs/2026-10-28-moss-layered-training-design.md)
+当前代码各功能的设计与实现说明见 [docs/design/README.md](docs/design/README.md)，其中包含：
+
+- [训练入口与主循环](docs/design/01-training-entry-and-loop.md)
+- [数据预处理与缓存](docs/design/02-data-and-cache.md)
+- [显存守卫、NF4 加载与 Block Swap](docs/design/03-vram-nf4-and-swap.md)
+- [LoRA 算法与分层训练](docs/design/04-lora-algorithms-and-layered.md)
+- [前向模式、注意力与数值精度](docs/design/05-attention-and-forward-modes.md)
+- [动态 Clean-end 噪声调度](docs/design/moss-dynamic-clean-end-design.md)
+- [残差稳定性与遥测](docs/design/moss-residual-stability-design.md)
+- [预览采样与指标日志](docs/design/08-preview-sampling-and-metrics.md)
+- [Checkpoint 与精确续训](docs/design/09-checkpoint-and-resume.md)
+
+历史调研与实施记录保留在 `docs/specs/` 与 `docs/plans/`，与当前代码冲突时以 `docs/design/` 和源码为准。
