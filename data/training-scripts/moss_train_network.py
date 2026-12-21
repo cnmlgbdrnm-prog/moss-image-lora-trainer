@@ -759,12 +759,24 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
         network.to(device=device, dtype=dtype)
     network.apply_lora_dtype(lora_dtype)
     log_moss_lora_scan(network)
-    from moss_mmdit import configure_attention_backend, configure_forward_mode, configure_fp16_fix
+    from moss_mmdit import configure_attention_backend, configure_forward_mode, configure_fp16_fix, configure_residual_rotation
+    from lib.moss_residual_rotation import validate_residual_rotation_dim
 
     use_fp32_residual = mixed_precision == "fp16" or (mixed_precision == "bf16" and residual_cfg.fp32_residual_in_bf16)
     fp16_fix = configure_fp16_fix("fp32_residual" if use_fp32_residual else "none")
     if fp16_fix != "none":
         print(f"[INFO] MOSS 残差精度 ({mixed_precision}): {fp16_fix}（residual 流 fp32）", flush=True)
+    rotation_requested = training_cfg.get("moss_residual_rotation", "none")
+    rotation_text = "none" if rotation_requested is None or rotation_requested == "" else str(rotation_requested)
+    try:
+        residual_rotation = configure_residual_rotation(rotation_text)
+        if residual_rotation != "none":
+            validate_residual_rotation_dim(int(dit.config.dim))
+    except ValueError as error:
+        print(f"[WARN] {error}，回退 none", flush=True)
+        residual_rotation = configure_residual_rotation("none")
+    if residual_rotation != "none":
+        print(f"[INFO] MOSS 残差旋转: {residual_rotation}", flush=True)
 
     forward_mode_text, forward_mode_warnings = _resolve_moss_forward_mode(training_cfg, blocks_to_swap, int(dataset_cfg.get("batch_size", 1) or 1))
     for line in forward_mode_warnings:

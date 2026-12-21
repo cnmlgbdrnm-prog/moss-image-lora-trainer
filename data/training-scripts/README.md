@@ -53,9 +53,10 @@ MOSS 与 Krea2 共用 `resolve_flow_loss_settings` 解析以下键，Anima 沿�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `moss_fp32_residual_in_bf16` | `false` | BF16 下是否把 42 层 residual 流保持为 fp32（fp16 始终强制启用，fp32 忽略）。开启会让 checkpoint 保存的残差输入从 bf16 变 fp32，估算额外占用约 281 MiB（512²）至 1.11 GiB（1024²）；非布尔值回退 false 并告警 |
+| `moss_residual_rotation` | `none` | `none` / `hadamard`。`hadamard` 时残差流保持在 $Q=(Q_3\otimes H_{\text{block}})\operatorname{diag}(s)P$ 旋转基，每个 block 做两次 $Q^\top$（norm 读出）与两次 $Q$（两个 delta 写回）；精确算术下与未旋转模型等价，只改变坐标峰值与浮点舍入。支持 `dim=2^k` 或 `3×2^k`（3072 走 `Q3⊗H1024`）；非法模式回退 `none` 并告警，非法维数报错 |
 | `moss_residual_telemetry_interval` | `50` | 残差爆层遥测间隔（优化器更新步），`0` 关闭，合法 `1..10000`；Python 负值/非整数回退 50，超过 10000 夹取并 `[WARN]` |
 
-遥测在目标步只包住一次 DiT forward，batch 内逐样本聚合每层 `abs_max`、`crest`、`top8_share` 与 NONFINITE 标记，并输出 3 行 `[MOSS residual]` 日志：摘要（hot/med/hot_layers/nonfinite）、42 字符热力图（0 基 block index，`10|10|10|10|2`）与 Top-3 层。热力图按各层 `crest / 本步有限层中位数` 分档（`·<0.5 ▂≥0.5 ▄≥0.8 ▆≥1.25 █≥1.5`），原生底模与 heal 后底模使用同一套相对刻度，避免绝对值顶格；`hot` 判定为 `crest ≥ max(100, 1.5×中位数)` 或 NONFINITE。检查点重算阶段已关闭采样，不会重复统计；采样结束立即移除 forward hooks。
+遥测在目标步只包住一次 DiT forward，batch 内逐样本聚合每层 `abs_max`、`crest`、`top8_share` 与 NONFINITE 标记，并输出 3 行 `[MOSS residual]` 日志：摘要（hot/med/hot_layers/nonfinite）、42 字符热力图（0 基 block index，`10|10|10|10|2`）与 Top-3 层。开启 `moss_residual_rotation=hadamard` 时 hook 观测到的是旋转基下的残差输出，因此日志中的 `abs_max`/`crest`/`top8_share` 反映旋转后的坐标分布；需要原基指标时关闭旋转或对保存张量做逆变换。热力图按各层 `crest / 本步有限层中位数` 分档（`·<0.5 ▂≥0.5 ▄≥0.8 ▆≥1.25 █≥1.5`），原生底模与 heal 后底模使用同一套相对刻度，避免绝对值顶格；`hot` 判定为 `crest ≥ max(100, 1.5×中位数)` 或 NONFINITE。检查点重算阶段已关闭采样，不会重复统计；采样结束立即移除 forward hooks。
 
 MOSS 日志的 `speed` 是最近 20 个优化步的平均训练速度，包含梯度累积；按步/按 epoch 的 checkpoint 保存、旧文件清理和预览采样不计入该指标，任务总耗时仍包含这些操作。采样结束后保留历史窗口，并继续计入下一步的真实训练耗时，避免一次长采样让后续 20 步虚报变慢。该计时修复在下次启动训练或断点续训时生效。
 

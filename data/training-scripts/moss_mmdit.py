@@ -2,8 +2,10 @@
 
 职责：逐字保留 OpenMOSS `MOSSImageTransformer` 的数值路径（RMSNorm、SwiGLU
 变体 `_situ`、RoPE 频率、调制、SDPA 注意力、逐样本变长文本），并在其上增加
-训练所需的梯度检查点、可选 cuDNN / flash-attn / xformers 注意力后端与 block swap 开关。上游没有独立的 modeling 文件，模型
-类定义在 `pipeline_moss_image.py` 内，官方明确允许复制后正常导入。
+训练所需的梯度检查点、可选 cuDNN / flash-attn / xformers 注意力后端、
+block swap 开关与可选在线残差正交旋转（`configure_residual_rotation`）。
+上游没有独立的 modeling 文件，模型类定义在 `pipeline_moss_image.py` 内，
+官方明确允许复制后正常导入。
 输入输出：`hidden_states` 为 DiT latent（B, 128, h, w），`timestep` 为
 [0,1000] 的流匹配时间（训练 1000σ；推理为 scheduler 时间步），
 `encoder_hidden_states` 为 Qwen3.5 文本嵌入（B, S, 4096），
@@ -33,6 +35,8 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.modeling_utils import ModelMixin
 from torch import nn
 from torch.nn import functional as F
+
+from lib.moss_residual_rotation import apply_residual_rotation, normalize_residual_rotation_mode
 
 
 class _RMSNorm(nn.Module):
@@ -89,6 +93,8 @@ _FP16_FIX = "none"
 _FP16_FIX_MODES = ("none", "fp32_residual")
 _FORWARD_MODE = "sequential"
 _FORWARD_MODES = ("sequential", "batched")
+_RESIDUAL_ROTATION = "none"
+_RESIDUAL_ROTATION_MODES = ("none", "hadamard")
 
 
 def configure_forward_mode(mode: str) -> str:
@@ -114,6 +120,41 @@ def configure_fp16_fix(mode: str) -> str:
         raise ValueError(f"未知 fp16 修复模式: {mode!r}（支持 {' / '.join(_FP16_FIX_MODES)}）")
     _FP16_FIX = normalized
     return normalized
+
+
+def configure_residual_rotation(mode: str) -> str:
+    """配置残差流在线正交旋转：none（默认）或 hadamard。
+
+    hadamard 时残差流维持旋转基，每个 block 在 norm 读出与 delta 写回处做
+    Q^T / Q；精确算术下与未旋转模型完全等价，仅改变浮点坐标与峰值分布。
+    """
+    global _RESIDUAL_ROTATION
+    normalized = normalize_residual_rotation_mode(mode)
+    if normalized not in _RESIDUAL_ROTATION_MODES:
+        raise ValueError(f"未知残差旋转模式: {mode!r}（支持 {' / '.join(_RESIDUAL_ROTATION_MODES)}）")
+    _RESIDUAL_ROTATION = normalized
+    return normalized
+
+
+def _rotate_residual(x: torch.Tensor) -> torch.Tensor:
+    if _RESIDUAL_ROTATION == "none":
+        return x
+    return apply_residual_rotation(x, inverse=False)
+
+
+def _rms_norm_input(norm: _RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    if _RESIDUAL_ROTATION == "none":
+        return norm(x)
+    scale = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    normalized = apply_residual_rotation(x.float() * scale, inverse=True)
+    return normalized.to(x.dtype) * norm.weight
+
+
+def _add_rotated_delta(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    if _RESIDUAL_ROTATION == "none":
+        return x + delta
+    rotated_delta = apply_residual_rotation(delta.float(), inverse=False)
+    return x + rotated_delta.to(x.dtype)
 
 
 def configure_attention_backend(name: str) -> str:
@@ -261,17 +302,17 @@ class _Block(nn.Module):
         if _FP16_FIX == "fp32_residual":
             x = x.float()
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
+        y = _rms_norm_input(self.norm1, x) * (1 + scale_a[:, None]) + shift_a[:, None]
         dtype = _weight_dtype(self.proj["q"])
         y = y.to(dtype)
         q = self.q_norm(self.proj["q"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj["k"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         v = self.proj["v"](y)
         attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
-        x = x + self.proj["o"](attn_out) * gate_a[:, None]
-        y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
+        x = _add_rotated_delta(x, self.proj["o"](attn_out) * gate_a[:, None])
+        y = _rms_norm_input(self.norm2, x) * (1 + scale_f[:, None]) + shift_f[:, None]
         hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
-        return x + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
+        return _add_rotated_delta(x, self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None])
 
 
 class _RoPE(nn.Module):
@@ -492,6 +533,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                 x = torch.cat((video, text), 1)
                 if _FP16_FIX == "fp32_residual":
                     x = x.float()
+                x = _rotate_residual(x)
                 modulation = mod[index : index + 1]
                 for layer_index, layer in enumerate(self.layers):
                     if layer_index in skip_layers:
@@ -508,7 +550,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                         x = layer(x, rope, modulation)
                     if self.blocks_to_swap:
                         self.offloader.submit_move_blocks(self.layers, layer_index)
-                x = self.final_norm_video(x[:, :video_len].to(self.final_norm_video.weight.dtype))
+                x = _rms_norm_input(self.final_norm_video, x[:, :video_len].to(self.final_norm_video.weight.dtype))
                 x = x * (1 + head[index : index + 1, 1, None]) + head[index : index + 1, 0, None]
                 x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
                 outputs.append(x.transpose(1, 2).reshape(1, -1, height, width))
@@ -546,6 +588,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         x = torch.cat((video, text), 1)
         if _FP16_FIX == "fp32_residual":
             x = x.float()
+        x = _rotate_residual(x)
         modulation = mod
         for layer_index, layer in enumerate(self.layers):
             if layer_index in skip_layers:
@@ -562,7 +605,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                 x = layer(x, rope, modulation, attn_mask=full_mask)
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks(self.layers, layer_index)
-        x = self.final_norm_video(x[:, :video_len].to(self.final_norm_video.weight.dtype))
+        x = _rms_norm_input(self.final_norm_video, x[:, :video_len].to(self.final_norm_video.weight.dtype))
         x = x * (1 + head[:, 1, None]) + head[:, 0, None]
         x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
         sample = x.transpose(1, 2).reshape(batch, -1, height, width)
