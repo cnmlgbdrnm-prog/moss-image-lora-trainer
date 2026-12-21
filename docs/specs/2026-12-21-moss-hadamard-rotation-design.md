@@ -1,6 +1,6 @@
 # MOSS 残差通道爆炸的数学解法调研与正交旋转（Hadamard）设计
 
-> **状态**：在线旋转已实现为可选开关 `moss_residual_rotation=hadamard`；256×256 10 步实测遥测已记录（见 §4.4）
+> **状态**：在线旋转已实现为可选开关 `moss_residual_rotation=hadamard`；256×256 10 步短探针遥测见 §4.4，两次完整训练观测（非受控 A/B）见 §4.5；likeness/细节收敛/最终质量对照与纯 fp16 三相对照尚未完成
 > **目标**：固定使用原生 MOSS-Image-Base 底模，评估在线正交旋转能否在不执行全参重训的前提下降低残差坐标峰值，并在精确算术下保持与原始 LoRA 权重兼容；本文给出成立条件和数值边界，不承诺真实底模上的固定倍数收益。
 > **日期**：2026-12-21
 > **范围**：`data/training-scripts/moss_mmdit.py`、`data/training-scripts/lib/moss_nf4.py`、`data/training-scripts/moss_train_network.py`、`data/training-scripts/lib/moss_residual_telemetry.py`
@@ -277,6 +277,19 @@ def apply_qt(y: torch.Tensor, inv_perm: torch.Tensor, signs: torch.Tensor, q3: t
 - **遥测口径**：`hadamard` 时 block forward hook 直接观测旋转基输出，因此 `abs_max`、`crest`、`top8_share` 是旋转坐标下的值；基线为原基坐标值。该对比说明坐标峰值与通道集中度被摊平，不改变模型函数（等价性由单测覆盖）。
 - **耗时/显存**：256² 下第 2–10 步平均训练速度 `none` 约 `1.6 s/it`，`hadamard` 约 `2.7–2.8 s/it`（约 +1.1–1.2 s/it，256² 小分辨率下相对开销明显；512/768 需另测）；峰值 allocated 均为 `4508–4511 MiB`（第 1 步 `4348 MiB`），未见显存上升。
 
+### 4.5 后续完整训练观测（2026-12-21，非受控 A/B）
+
+两次实际训练都开启了 `fp32_residual`，因此只能观察训练稳定性、残差分布和采样是否正常：既不能把“没有溢出”归因于旋转，也不足以回答 likeness、细节收敛速度或最终画质是否提升。
+
+| 运行 | 数据与配置 | 步数/epoch | 残差遥测 | loss/稳定性 | 采样 |
+|---|---|---|---|---|---|
+| `dogma-淫纹 v5测试-v2`（旋转） | 267 张、3 个数据源，256×256，batch 3，grad_accum 2，rank 64，Muon 3e-4，`hadamard`，每步遥测 | 4 epoch + 停止时 1 步，共 505 步 | 505 次：`nonfinite=0`，`hot=0/42`，med crest 15.8–19.3×（均值 17.72×），top3 最高 crest 53×，最高峰值 4k，top8 最高 2% | epoch 平均 loss 0.8673→0.7996→0.7854→0.7762；grad_norm 均值 0.157 | 4 张 768×768 采样正常（ep1–ep4） |
+| `NAI5-1date_512`（无旋转基线） | 36 张，512² 面积桶 384×672，repeats 4，batch 2，grad_accum 1，rank 32，Muon 2e-4，`none`，每 10 步遥测 | 18 epoch，1296 步 | 130 次：`nonfinite=0`，med crest 841.8–875.7×（均值 862.1×），top3 最高 crest 1244×，最高峰值 60000，top8 最高 88%，最热层 L25/L26/L27 | epoch 平均 loss 0.716–0.827；grad_norm 均值 0.125；速度中位 7.2 s/it | 9 张 512×896 采样正常（ep2–ep18） |
+
+- 512² 无旋转基线在完整训练中持续出现原生底模的原始坐标尖峰（峰值 60000、top8 最高 88%），与 §4.4 及社区报告一致；旋转轮在 256² 505 步中，旋转基观测的坐标峰值保持被摊平（med crest 均值 17.72×、峰值 4k）。
+- 两次运行的数据集、分辨率、batch、rank、lr 和是否旋转均不同，**不是同配置 A/B**；尚未做 `none` vs `hadamard` 的 likeness、细节收敛或最终画质对比，也未做 `fp32_residual=False` 纯 fp16 下的 `无保护 / FP16_FIX 1/16 / Hadamard` 对照。
+- 原始训练图片、caption、checkpoint、日志/CSV/汇总 JSON 未同步到 git 仓库：它们属于用户数据与模型产物；独立仓库只同步源码、测试、配置说明与设计文档。实验配置与遥测口径以上表为准，原始记录保留在运行输出的本地目录。
+
 ---
 
 ## 5. 三条路线总对比与工程建议
@@ -286,7 +299,7 @@ def apply_qt(y: torch.Tensor, inv_perm: torch.Tensor, signs: torch.Tensor, q3: t
 | **直接削减大通道** | ❌（41–57% 误差） | 降了但模型函数被改 | — | — | **禁止** |
 | **加权 RMSNorm + Annealed Heal** | 起点精确等价，需全参重训 | 可控压低 | ✅（改变实际权重） | 视权重而定 | 不在原生底模 LoRA 训练器内实现 |
 | **离线全静态 Hadamard 吸收** | ❌（被 AdaLN/gate/RMSNorm 权重破坏） | — | — | — | **不可行** |
-| **在线 FWHT（残差流旋转）** | ✅ 精确算术；低精度有舍入 | 逐 token 依赖支撑；平坦 Hadamard 单尖峰约 55×，8 等幅尖峰 6.9–19.6×；不保证 3k；256² 实测 10 步 top3 峰值 54–59k→3–4k | ❌（回到原基后 Linear 输入不变） | ✅ | 原生底模上唯一零权重改动的降峰候选，已以 `moss_residual_rotation=hadamard` 接入；bf16+fp32_residual 下不改善数值精度，逐 token 分布与 512/768 s/it 仍待补测 |
+| **在线 FWHT（残差流旋转）** | ✅ 精确算术；低精度有舍入 | 逐 token 依赖支撑；平坦 Hadamard 单尖峰约 55×，8 等幅尖峰 6.9–19.6×；不保证 3k；256² 10 步探针 top3 峰值 54–59k→3–4k，505 步旋转训练峰值维持 ≤4k | ❌（回到原基后 Linear 输入不变） | ✅ | 原生底模上唯一零权重改动的降峰候选，已以 `moss_residual_rotation=hadamard` 接入；bf16+fp32_residual 下不改善数值精度，逐 token 分布、纯 fp16 三相对照与受控质量 A/B 仍待补测 |
 | **`fp32_residual` + `fp32` LoRA + `Muon`** | ✅ 数值精度方案（不改模型函数） | 保持 `~60k` 但 fp32 安全 | — | ✅ | **当前已落地的数值精度方案** |
 
 ---
@@ -296,7 +309,8 @@ def apply_qt(y: torch.Tensor, inv_perm: torch.Tensor, signs: torch.Tensor, q3: t
 1. 讨论和验收固定使用**原生 MOSS-Image-Base 底模**，不以其他底模替代；在 `bf16 + fp32_residual + fp32 LoRA + Muon` 下，`60k` 通道在 fp32 残差流中不会造成精度吞噬或溢出，`step=1..150` 日志稳定在 `~56k–61k`、`nonfinite=none`。
 2. 在线 FWHT 已接入为可选配置 `moss_residual_rotation=hadamard`，是当前唯一保持原生底模权重不变、在精确算术下与原生函数完全等价、同时降低残差坐标峰值的路线；它不改变 NF4 权重量化误差，也不能替代 `fp32_residual` 的累加精度保护。256² 10 步实测（§4.4）已记录逐 step 的爆炸层分布与峰值；若目标是 `fp16` 且关闭 `fp32_residual` 时的坐标溢出控制，或需要确认原生底模的逐 token 峰值分布，仍需补做以下测量：
 3. 后续深化验证需补做以下测量：
+   - 同数据、同配置、同种子的 `none` vs `hadamard` 受控 A/B（likeness、细节收敛速度、最终质量），而不是跨数据集/分辨率比较；
+   - `fp32_residual=False` 纯 fp16 下的 `无保护 / FP16_FIX 1/16 / Hadamard` 三相对照（`nonfinite`、峰值、`s/it`、显存）；
    - 按 token 统计 `max`、`L2`、`RMS`、`crest`、`top-k` 能量占比、尖峰支撑与符号分布，以及旋转后的逐 token/全局峰值分布；
-   - 明确 $Q$ 构造（$H_{1024}^{\oplus3}P$、$Q_3\otimes H_{1024}$ 或 $H_{12}\otimes H_{256}$）、$Q_3$ 最大元素与执行 dtype；
-   - 验证精确算术等价性（fp64 小模型/单 block 对拍）及 fp16 实际输出/梯度误差、`nonfinite` 数量、`s/it`、显存和 checkpoint 重算开销。
-4. 当前验收状态：`moss_mmdit.py` 已提供 `configure_residual_rotation("none" | "hadamard")` 与 `moss_residual_rotation` 配置开关，开启时按 §3.2.4 维持旋转空间残差流；单测覆盖 transform 往返/范数、dim=64 与 192 的前向与梯度等价、fp32_residual、梯度检查点、skip_layers；256² 原生底模实测见 §4.4。后续若扩展到 fp16 或大分辨率，仍需记录逐 token/全局 `max`、`crest`、`top8`、`nonfinite` 与单步耗时 `s/it`；合成样例的 `9.24×` 等结果不得写成真实底模保证值。
+   - 512/768 等大分辨率下旋转的 `s/it`、显存与导出 LoRA 在外部推理器中的低精度行为。
+4. 当前验收状态：`moss_mmdit.py` 已提供 `configure_residual_rotation("none" | "hadamard")` 与 `moss_residual_rotation` 配置开关，开启时按 §3.2.4 维持旋转空间残差流；单测覆盖 transform 往返/范数、dim=64 与 192 的前向与梯度等价、fp32_residual、梯度检查点、skip_layers；256² 原生底模 10 步探针见 §4.4，两次完整训练观测见 §4.5。受控的 likeness/细节/最终质量 A/B 与纯 fp16 三相对照仍待完成；合成样例的 `9.24×` 等结果不得写成真实底模保证值。
