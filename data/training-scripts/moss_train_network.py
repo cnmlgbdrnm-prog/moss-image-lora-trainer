@@ -43,6 +43,7 @@ from lib.anima_network_support import (
     conditional_loss,
     get_huber_threshold,
     parse_network_args,
+    resolve_flow_loss_settings,
 )
 from lib.config import load_config, load_sample_runtime_config
 from lib.dataset import BucketBatchSampler, EpochShuffleSampler, ImageCaptionDataset, _find_caption
@@ -66,6 +67,7 @@ from lib.moss_sigma_schedule import (
     MOSS_NATIVE_CLEAN_END_SHARE,
     MossAdaptiveCleanEndState,
     MossCleanEndTracker,
+    format_moss_adaptive_window_log,
     format_moss_sigma_log,
     parse_moss_sigma_schedule_config,
     resolve_step_clean_end,
@@ -1064,12 +1066,8 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
     if empty_cache_interval != 50:
         print(f"[INFO] empty_cache 间隔: {empty_cache_interval} 步", flush=True)
     speed_tracker = SpeedTracker()
-    loss_type = str(training_cfg.get("loss_type", "l2") or "l2")
-    huber_c = float(training_cfg.get("huber_c", 0.001) or 0)
-    huber_scale = float(training_cfg.get("huber_scale", 1.0) or 1.0)
-    huber_schedule = str(training_cfg.get("huber_schedule", "exp") or "exp")
+    loss_type, huber_c, huber_scale, huber_schedule, weighting_scheme = resolve_flow_loss_settings(training_cfg)
     max_grad_norm = float(training_cfg.get("max_grad_norm", 1.0) or 0)
-    weighting_scheme = str(training_cfg.get("weighting_scheme", "uniform") or "uniform")
     sigma_schedule_cfg = parse_moss_sigma_schedule_config(training_cfg)
     for warning in sigma_schedule_cfg.warnings:
         print(warning, flush=True)
@@ -1172,7 +1170,11 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
                         )
                         last_schedule_step = global_step
                     target_clean_end = last_sigma_target
-                sigmas = sample_moss_sigmas(bsz, device, clean_end_share=target_clean_end)
+                if adaptive_state is not None:
+                    sigmas, mixture_mask = sample_moss_sigmas(bsz, device, clean_end_share=target_clean_end, return_mixture_mask=True)
+                else:
+                    sigmas = sample_moss_sigmas(bsz, device, clean_end_share=target_clean_end)
+                    mixture_mask = None
                 noisy, target, timesteps = build_moss_flow_batch(latents, sigmas)
 
                 text_parts = []
@@ -1219,7 +1221,9 @@ def train(config: dict, resume_path: str | None = None, *, cache_only: bool = Fa
                 weighting = compute_loss_weighting(weighting_scheme, sigmas)
                 # Accelerate.backward 已按梯度累积步数缩放；这里保留原始均值。
                 loss = (loss * weighting).mean()
-                sigma_tracker.record(sigmas, unweighted_loss)
+                sigma_window_settled = sigma_tracker.record(sigmas, unweighted_loss, mixture_mask)
+                if sigma_window_settled and adaptive_state is not None and adaptive_state.last_window is not None:
+                    print(format_moss_adaptive_window_log(adaptive_state.last_window), flush=True)
                 del unweighted_loss
                 loss_value = float(loss.item())
                 current_loss = loss_value

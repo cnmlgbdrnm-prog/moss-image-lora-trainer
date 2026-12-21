@@ -1,6 +1,6 @@
 """Anima network 训练入口支持模块。
 
-职责：承载 LoRA 注入、模型输入适配、flow loss、文本编码缓存及入口通用辅助逻辑；预览采样已拆分至 anima_sampling_support；不负责训练循环与 CLI 编排。
+职责：承载 LoRA 注入、模型输入适配、flow loss（含 sigma_sqrt 权重下界保护与 Huber 阈值校验）、文本编码缓存及入口通用辅助逻辑；预览采样已拆分至 anima_sampling_support；不负责训练循环与 CLI 编排。
 数据链路：训练配置与模型对象 → 网络/损失/缓存辅助处理 → 张量、可训练参数、状态字典。
 依赖：PyTorch、safetensors、可选的 LyCORIS，以及随训练脚本分发的 sd-scripts Anima 推理模块。
 副作用：按配置动态导入 LoRA/推理后端，可能修改 sys.path 和 LyCORIS 目标预设，打印训练状态。
@@ -661,11 +661,38 @@ def sample_flow_timesteps(batch_size, device, training_cfg):
     return sigmas.clamp(1e-6, 1.0 - 1e-6)
 
 
+LOSS_WEIGHTING_SIGMA_FLOOR = 0.1
+LOSS_WEIGHTING_WEIGHT_MAX = 100.0
+
+
+def resolve_flow_loss_settings(training_cfg: dict) -> tuple[str, float, float, str, str]:
+    """解析 MOSS/Krea2 共用的 flow loss 配置。
+
+    返回 (loss_type, huber_c, huber_scale, huber_schedule, weighting_scheme)；
+    缺省为 l2 / 0.1 / 1.0 / exponential / uniform，字符串统一去空白并转小写。
+    数值合法性由 get_huber_threshold 在实际使用 Huber 类损失时校验。
+    """
+    cfg = training_cfg if isinstance(training_cfg, dict) else {}
+    loss_type = str(cfg.get("loss_type", "l2") or "l2").strip().lower()
+    huber_c_raw = cfg.get("huber_c", 0.1)
+    huber_c = 0.1 if huber_c_raw is None or huber_c_raw == "" else float(huber_c_raw)
+    huber_scale_raw = cfg.get("huber_scale", 1.0)
+    huber_scale = 1.0 if huber_scale_raw is None or huber_scale_raw == "" else float(huber_scale_raw)
+    huber_schedule = str(cfg.get("huber_schedule", "exponential") or "exponential").strip().lower()
+    weighting_scheme = str(cfg.get("weighting_scheme", "uniform") or "uniform").strip().lower()
+    return loss_type, huber_c, huber_scale, huber_schedule, weighting_scheme
+
+
 def compute_loss_weighting(weighting_scheme, sigmas):
-    """Compute flow matching loss weighting per timestep, matching kohya Anima."""
-    if weighting_scheme == "sigma_sqrt":
-        weighting = (sigmas**-2.0).float()
-    elif weighting_scheme == "cosmap":
+    """计算逐样本 flow matching loss 权重，对齐 kohya Anima。
+
+    sigma_sqrt 把 sigma 下界夹到 LOSS_WEIGHTING_SIGMA_FLOOR（0.1），权重上限 100；
+    MOSS 的 1% uniform 分支可能抽到 1e-6，未夹取时 sigma^-2 会放大到 1e12。
+    """
+    scheme = str(weighting_scheme or "").strip().lower()
+    if scheme == "sigma_sqrt":
+        weighting = (sigmas.clamp_min(LOSS_WEIGHTING_SIGMA_FLOOR) ** -2.0).float().clamp_max(LOSS_WEIGHTING_WEIGHT_MAX)
+    elif scheme == "cosmap":
         bot = 1 - 2 * sigmas + 2 * sigmas**2
         weighting = 2 / (math.pi * bot)
     else:
@@ -683,15 +710,29 @@ def scheduler_timesteps_from_sigmas(sigmas, num_train_timesteps=1000):
 
 
 def get_huber_threshold(timesteps, loss_type, huber_c, huber_scale, huber_schedule, num_train_timesteps=1000):
-    """Compute Huber/smooth_l1 threshold per timestep, matching kohya train_util."""
+    """计算 Huber/smooth_l1 逐样本阈值，对齐 kohya train_util。
+
+    校验 huber_c/huber_scale 为正有限数；schedule 统一小写并兼容 exp 别名，
+    未知值直接抛 ValueError，禁止非法阈值进入损失计算。
+    """
     if loss_type not in ("huber", "smooth_l1"):
         return None
+    try:
+        huber_c_value = float(huber_c)
+        huber_scale_value = float(huber_scale)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"huber_c/huber_scale 必须为有限正数，收到 huber_c={huber_c!r}, huber_scale={huber_scale!r}") from error
+    if not (math.isfinite(huber_c_value) and huber_c_value > 0):
+        raise ValueError(f"huber_c 必须为有限正数，收到 {huber_c!r}")
+    if not (math.isfinite(huber_scale_value) and huber_scale_value > 0):
+        raise ValueError(f"huber_scale 必须为有限正数，收到 {huber_scale!r}")
     b_size = timesteps.shape[0]
-    if huber_schedule == "exponential":
-        alpha = -math.log(huber_c) / num_train_timesteps
-        result = torch.exp(-alpha * timesteps) * huber_scale
-    elif huber_schedule == "constant":
-        result = torch.full((b_size,), huber_c * huber_scale, device=timesteps.device)
+    schedule = str(huber_schedule or "").strip().lower()
+    if schedule in ("exponential", "exp"):
+        alpha = -math.log(huber_c_value) / num_train_timesteps
+        result = torch.exp(-alpha * timesteps) * huber_scale_value
+    elif schedule == "constant":
+        result = torch.full((b_size,), huber_c_value * huber_scale_value, device=timesteps.device)
     else:
         raise ValueError(f"Unknown huber_schedule: {huber_schedule}")
     return result

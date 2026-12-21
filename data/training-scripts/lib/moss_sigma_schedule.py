@@ -1,10 +1,10 @@
 """MOSS-Image 训练噪声调度 — sigma 混合采样、Clean-end 进度曲线、自适应限幅与日志统计。
 
-职责：集中实现截断 logit-normal + 1% uniform 的基础 sigma 采样、Clean-end 低噪声分量混合、
-training 配置解析与回退、四段进度目标曲线与按 epoch 循环曲线、呼吸回拉、auto_adaptive 翻滚窗口和日志行格式化。
-输入输出：batch 大小/设备/随机数生成器/可选目标占比 → sigma 张量；training 配置 →
-`MossSigmaScheduleConfig`；步数/总步数与用户区间 → 目标占比与呼吸状态；逐样本 loss/sigma →
-自适应 bias 与窗口统计；日志字段 → "[MOSS sigma]" 摘要行。
+职责：集中实现截断 logit-normal + 1% uniform 的基础 sigma 采样、Clean-end 低噪声分量混合与分量 mask、
+training 配置解析与回退、四段进度目标曲线与按 epoch 循环曲线、呼吸回拉、auto_adaptive v2 分桶窗口/置信度门控/衰减 PI 控制器和日志行格式化。
+输入输出：batch 大小/设备/随机数生成器/可选目标占比 → sigma 张量与可选低噪声分量 mask；training 配置 →
+`MossSigmaScheduleConfig`；步数/总步数与用户区间 → 目标占比与呼吸状态；逐样本 loss/sigma/mask →
+自适应 bias、窗口充分统计量与日志；日志字段 → "[MOSS sigma]" 与 "[MOSS adaptive]" 摘要行。
 依赖：仅 PyTorch 与标准库；不导入训练入口或其他模型支持模块。
 副作用：无持久副作用；采样消耗传入 generator 的随机流，tracker 会把张量搬回 CPU float64 统计。
 """
@@ -48,8 +48,15 @@ MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT = 0.08
 MOSS_CLEAN_END_ADAPTIVE_STEP_UP = 0.015
 MOSS_CLEAN_END_ADAPTIVE_STEP_DOWN = 0.02
 MOSS_CLEAN_END_ADAPTIVE_EMA_ALPHA = 0.95
+# v2 信号在 log(loss) 空间比较：效果量门槛沿用约 5% / 3pp 的原始语义，
+# 另加统计置信度 z 门槛与每窗口衰减，避免小样本噪声把 bias 推成随机游走。
 MOSS_CLEAN_END_ADAPTIVE_NOISY_REBOUND = 0.05
 MOSS_CLEAN_END_ADAPTIVE_SLOW_GAP = 0.03
+MOSS_CLEAN_END_ADAPTIVE_Z_THRESHOLD = 2.0
+MOSS_CLEAN_END_ADAPTIVE_Z_GAIN = 0.01
+MOSS_CLEAN_END_ADAPTIVE_DECAY = 0.95
+MOSS_CLEAN_END_ADAPTIVE_LOG_EPS = 1e-8
+MOSS_CLEAN_END_ADAPTIVE_SE_FLOOR = 1e-6
 MOSS_SIGMA_SCHEDULE_MODES = ("native", "auto_progress", "auto_adaptive")
 
 
@@ -72,8 +79,13 @@ def _sample_moss_clean_sigmas(size: int, device: torch.device | str, generator: 
 
 
 def sample_moss_sigmas(
-    batch_size: int, device: torch.device | str, generator: torch.Generator | None = None, clean_end_share: float | None = None
-) -> torch.Tensor:
+    batch_size: int,
+    device: torch.device | str,
+    generator: torch.Generator | None = None,
+    clean_end_share: float | None = None,
+    *,
+    return_mixture_mask: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """按 MOSS 技术报告采样训练 sigma：截断 logit-normal + 1% 均匀混合。
 
     设计口径（来源 O6 Table 6 / C3）：sigma = sigmoid(s·z − mu) / cutoff，
@@ -85,11 +97,16 @@ def sample_moss_sigmas(
     P(sigma<=0.5) 目标；1% 均匀混合始终只在最外层叠加一次。
     clean_end_share=None 时随机数抽取顺序保持 [quantile, uniform_mask, uniform]，
     结果与旧实现逐元素一致。
+
+    return_mixture_mask=True 时返回 (sigmas, mixture_mask)，mask 标记该样本是否来自
+    低噪声 Kumaraswamy 分量（最外层 1% uniform 仍可能改写最终 sigma）；不改变任何随机数
+    抽取次数或顺序，默认 False 保持旧返回类型。
     """
     if int(batch_size) <= 0:
         raise ValueError(f"batch_size 必须为正整数，收到 {batch_size!r}")
     size = int(batch_size)
     sigmas = _sample_moss_logit_normal(size, device, generator)
+    mixture_mask = torch.zeros(size, device=device, dtype=torch.bool)
     if clean_end_share is not None:
         share = float(clean_end_share)
         if not math.isfinite(share):
@@ -98,11 +115,14 @@ def sample_moss_sigmas(
             q = (share - MOSS_NATIVE_CLEAN_END_SHARE) / (1.0 - MOSS_NATIVE_CLEAN_END_SHARE)
             q = min(1.0, max(0.0, q))
             clean = _sample_moss_clean_sigmas(size, device, generator)
-            mix_mask = torch.rand(size, device=device, generator=generator, dtype=torch.float32) < q
-            sigmas = torch.where(mix_mask, clean, sigmas)
+            mixture_mask = torch.rand(size, device=device, generator=generator, dtype=torch.float32) < q
+            sigmas = torch.where(mixture_mask, clean, sigmas)
     uniform_mask = torch.rand(size, device=device, generator=generator, dtype=torch.float32) < MOSS_SIGMA_UNIFORM
     uniform = torch.rand(size, device=device, generator=generator, dtype=torch.float32)
-    return torch.where(uniform_mask, uniform, sigmas).clamp(min=MOSS_SIGMA_MIN, max=1.0)
+    result = torch.where(uniform_mask, uniform, sigmas).clamp(min=MOSS_SIGMA_MIN, max=1.0)
+    if return_mixture_mask:
+        return result, mixture_mask
+    return result
 
 
 @dataclass(frozen=True)
@@ -325,50 +345,126 @@ def resolve_step_clean_end(
     return target, breathe_active, p
 
 
-class MossAdaptiveCleanEndState:
-    """auto_adaptive 的翻滚窗口状态：分桶未加权 loss、相对变化率与限幅 bias。
+@dataclass(frozen=True)
+class MossAdaptiveWindowStats:
+    """auto_adaptive 单窗口充分统计量与本次控制动作，供日志与离线回放校准。"""
 
-    两桶各自累计到 >=16 个有限样本才结算一次；首窗只建基线；bias 硬限幅 ±0.08；
-    日志 EMA 按每个有限样本更新，只用于展示。
+    window_index: int
+    native_clean_count: int
+    native_clean_mean: float
+    native_clean_var: float
+    mix_clean_count: int
+    mix_clean_mean: float | None
+    mix_clean_var: float
+    noisy_count: int
+    noisy_mean: float
+    noisy_var: float
+    z_lag: float | None
+    z_rebound: float | None
+    action: str
+    bias_before: float
+    bias_after: float
+
+
+class MossAdaptiveCleanEndState:
+    """auto_adaptive v2 的翻滚窗口状态：固定分布分桶 log loss + 置信度门控 + 衰减 PI 控制器。
+
+    三个固定分布桶：原生 clean（sigma<=0.5 且非低噪声分量）、混合 clean（低噪声分量且
+    最终 sigma<=0.5）、noisy（sigma>0.5）。控制信号只使用原生 clean 与 noisy：混合 clean
+    占比随目标占比 r 变化，若并入 clean 会引入组成混杂；它仍累计充分统计量用于诊断和回放。
+    原生 clean 与 noisy 各累计到 >=16 个有限样本才结算；首窗只建基线；后续窗口对
+    log(loss) 变化做 Welch 标准误估计，要求同时超过效应量门槛与 z 置信度门槛；bias 每窗
+    先乘 decay 再叠加置信度加权的步长，硬限幅 ±0.08。
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        window_min_samples: int = MOSS_CLEAN_END_ADAPTIVE_WINDOW,
+        bias_limit: float = MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT,
+        step_up_max: float = MOSS_CLEAN_END_ADAPTIVE_STEP_UP,
+        step_down_max: float = MOSS_CLEAN_END_ADAPTIVE_STEP_DOWN,
+        z_threshold: float = MOSS_CLEAN_END_ADAPTIVE_Z_THRESHOLD,
+        z_gain: float = MOSS_CLEAN_END_ADAPTIVE_Z_GAIN,
+        decay: float = MOSS_CLEAN_END_ADAPTIVE_DECAY,
+        rebound_effect: float = MOSS_CLEAN_END_ADAPTIVE_NOISY_REBOUND,
+        lag_effect: float = MOSS_CLEAN_END_ADAPTIVE_SLOW_GAP,
+    ) -> None:
+        self.window_min_samples = max(1, int(window_min_samples))
+        self.bias_limit = max(0.0, float(bias_limit))
+        self.step_up_max = max(0.0, float(step_up_max))
+        self.step_down_max = max(0.0, float(step_down_max))
+        self.z_threshold = float(z_threshold)
+        self.z_gain = max(0.0, float(z_gain))
+        self.decay = min(1.0, max(0.0, float(decay)))
+        self.rebound_effect = float(rebound_effect)
+        self.lag_effect = float(lag_effect)
+        self.reset()
+
+    def reset(self) -> None:
+        """恢复默认状态（断点续训/重新开始时归零），保留构造时的控制器参数。"""
         self.bias = 0.0
-        self.window_clean_sum = 0.0
-        self.window_clean_count = 0
-        self.window_noisy_sum = 0.0
-        self.window_noisy_count = 0
-        self.prev_clean: float | None = None
-        self.prev_noisy: float | None = None
         self.ema_clean: float | None = None
         self.ema_noisy: float | None = None
         self.settled_windows = 0
+        self.prev_native_clean_mean: float | None = None
+        self.prev_native_clean_var = 0.0
+        self.prev_native_clean_count = 0
+        self.prev_noisy_mean: float | None = None
+        self.prev_noisy_var = 0.0
+        self.prev_noisy_count = 0
+        self.last_window: MossAdaptiveWindowStats | None = None
+        self.window_native_count = 0
+        self.window_native_log_sum = 0.0
+        self.window_native_log_sq_sum = 0.0
+        self.window_mix_count = 0
+        self.window_mix_log_sum = 0.0
+        self.window_mix_log_sq_sum = 0.0
+        self.window_noisy_count = 0
+        self.window_noisy_log_sum = 0.0
+        self.window_noisy_log_sq_sum = 0.0
 
-    def reset(self) -> None:
-        """恢复默认状态（断点续训/重新开始时归零）。"""
-        self.__init__()
+    @property
+    def window_clean_count(self) -> int:
+        """当前窗口 clean 总样本数（原生 clean + 混合 clean，供诊断与兼容读取）。"""
+        return self.window_native_count + self.window_mix_count
 
-    def observe(self, per_sample_loss: torch.Tensor, sigmas: torch.Tensor) -> bool:
-        """收纳一个 micro-batch 的逐样本未加权 loss 与 sigma；返回是否完成窗口结算。"""
+    def observe(self, per_sample_loss: torch.Tensor, sigmas: torch.Tensor, mixture_mask: torch.Tensor | None = None) -> bool:
+        """收纳一个 micro-batch 的逐样本未加权 loss、sigma 与可选低噪声分量 mask；返回是否完成窗口结算。"""
         losses = per_sample_loss.detach().to("cpu", torch.float64).reshape(-1).tolist()
         sigma_values = sigmas.detach().to("cpu", torch.float64).reshape(-1).tolist()
-        return self._observe_values(losses, sigma_values)
+        if mixture_mask is None:
+            mixture_values = [False] * len(losses)
+        else:
+            mask_values = mixture_mask.detach().to("cpu", torch.bool).reshape(-1)
+            if int(mask_values.numel()) != len(losses):
+                raise ValueError("per_sample_loss 与 mixture_mask 的样本数必须一致")
+            mixture_values = mask_values.tolist()
+        return self._observe_values(losses, sigma_values, mixture_values)
 
-    def _observe_values(self, losses: list[float], sigma_values: list[float]) -> bool:
-        """已搬到 CPU float64 的列表入口，供 tracker 复用避免二次转换。"""
-        if len(losses) != len(sigma_values):
-            raise ValueError("per_sample_loss 与 sigmas 的样本数必须一致")
-        for loss_value, sigma in zip(losses, sigma_values, strict=True):
+    def _observe_values(self, losses: list[float], sigma_values: list[float], mixture_values: list[bool]) -> bool:
+        """已搬到 CPU 的列表入口，供 tracker 复用避免二次转换。"""
+        if len(losses) != len(sigma_values) or len(losses) != len(mixture_values):
+            raise ValueError("per_sample_loss、sigmas 与 mixture_mask 的样本数必须一致")
+        for loss_value, sigma, is_mixture in zip(losses, sigma_values, mixture_values, strict=True):
             if not (math.isfinite(loss_value) and math.isfinite(sigma)):
                 continue
+            log_loss = math.log(max(float(loss_value), MOSS_CLEAN_END_ADAPTIVE_LOG_EPS))
             if sigma <= MOSS_CLEAN_END_CLEAN_THRESHOLD:
-                self.window_clean_sum += loss_value
-                self.window_clean_count += 1
-                self.ema_clean = self._ema(self.ema_clean, loss_value)
+                self.ema_clean = self._ema(self.ema_clean, float(loss_value))
+                if is_mixture:
+                    self.window_mix_count += 1
+                    self.window_mix_log_sum += log_loss
+                    self.window_mix_log_sq_sum += log_loss * log_loss
+                else:
+                    self.window_native_count += 1
+                    self.window_native_log_sum += log_loss
+                    self.window_native_log_sq_sum += log_loss * log_loss
             else:
-                self.window_noisy_sum += loss_value
+                self.ema_noisy = self._ema(self.ema_noisy, float(loss_value))
                 self.window_noisy_count += 1
-                self.ema_noisy = self._ema(self.ema_noisy, loss_value)
+                self.window_noisy_log_sum += log_loss
+                self.window_noisy_log_sq_sum += log_loss * log_loss
         return self._maybe_settle()
 
     @staticmethod
@@ -378,28 +474,88 @@ class MossAdaptiveCleanEndState:
         alpha = MOSS_CLEAN_END_ADAPTIVE_EMA_ALPHA
         return alpha * current + (1.0 - alpha) * value
 
+    @staticmethod
+    def _mean_and_var(count: int, total: float, total_sq: float) -> tuple[float | None, float]:
+        if count <= 0:
+            return None, 0.0
+        mean = total / count
+        if count <= 1:
+            return mean, 0.0
+        variance = (total_sq - count * mean * mean) / (count - 1)
+        return mean, max(0.0, variance)
+
+    def _clamp_bias(self, value: float) -> float:
+        return min(self.bias_limit, max(-self.bias_limit, value))
+
+    def _settle_bias_update(self, native_mean: float, native_var: float, noisy_mean: float, noisy_var: float) -> tuple[float | None, float | None, str, float]:
+        """返回 (z_lag, z_rebound, action, 新 bias)；首窗只建基线。"""
+        if self.prev_native_clean_mean is None or self.prev_noisy_mean is None:
+            return None, None, "baseline", self.bias
+        se_native = math.sqrt(
+            self.prev_native_clean_var / max(1, self.prev_native_clean_count)
+            + native_var / max(1, self.window_native_count)
+            + MOSS_CLEAN_END_ADAPTIVE_SE_FLOOR**2
+        )
+        se_noisy = math.sqrt(
+            self.prev_noisy_var / max(1, self.prev_noisy_count) + noisy_var / max(1, self.window_noisy_count) + MOSS_CLEAN_END_ADAPTIVE_SE_FLOOR**2
+        )
+        delta_native = native_mean - self.prev_native_clean_mean
+        delta_noisy = noisy_mean - self.prev_noisy_mean
+        gap = delta_native - delta_noisy
+        z_rebound = delta_noisy / se_noisy
+        z_lag = gap / math.sqrt(se_native * se_native + se_noisy * se_noisy)
+        decayed_bias = self.decay * self.bias
+        if delta_noisy > self.rebound_effect and z_rebound > self.z_threshold:
+            magnitude = min(self.step_down_max, self.z_gain * (z_rebound - self.z_threshold))
+            return z_lag, z_rebound, "down", self._clamp_bias(decayed_bias - magnitude)
+        if gap > self.lag_effect and z_lag > self.z_threshold:
+            magnitude = min(self.step_up_max, self.z_gain * (z_lag - self.z_threshold))
+            return z_lag, z_rebound, "up", self._clamp_bias(decayed_bias + magnitude)
+        return z_lag, z_rebound, "hold", self._clamp_bias(decayed_bias)
+
     def _maybe_settle(self) -> bool:
-        if self.window_clean_count < MOSS_CLEAN_END_ADAPTIVE_WINDOW or self.window_noisy_count < MOSS_CLEAN_END_ADAPTIVE_WINDOW:
+        if self.window_native_count < self.window_min_samples or self.window_noisy_count < self.window_min_samples:
             return False
-        mean_clean = self.window_clean_sum / self.window_clean_count
-        mean_noisy = self.window_noisy_sum / self.window_noisy_count
-        if self.prev_clean is None or self.prev_noisy is None:
-            self.prev_clean = mean_clean
-            self.prev_noisy = mean_noisy
-        else:
-            rel_clean = (mean_clean - self.prev_clean) / max(self.prev_clean, 1e-6)
-            rel_noisy = (mean_noisy - self.prev_noisy) / max(self.prev_noisy, 1e-6)
-            if rel_noisy > MOSS_CLEAN_END_ADAPTIVE_NOISY_REBOUND:
-                self.bias -= MOSS_CLEAN_END_ADAPTIVE_STEP_DOWN
-            elif rel_clean - rel_noisy > MOSS_CLEAN_END_ADAPTIVE_SLOW_GAP:
-                self.bias += MOSS_CLEAN_END_ADAPTIVE_STEP_UP
-            self.bias = min(MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, max(-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, self.bias))
-            self.prev_clean = mean_clean
-            self.prev_noisy = mean_noisy
-        self.window_clean_sum = 0.0
-        self.window_clean_count = 0
-        self.window_noisy_sum = 0.0
+        native_mean, native_var = self._mean_and_var(self.window_native_count, self.window_native_log_sum, self.window_native_log_sq_sum)
+        noisy_mean, noisy_var = self._mean_and_var(self.window_noisy_count, self.window_noisy_log_sum, self.window_noisy_log_sq_sum)
+        mix_mean, mix_var = self._mean_and_var(self.window_mix_count, self.window_mix_log_sum, self.window_mix_log_sq_sum)
+        if native_mean is None or noisy_mean is None:
+            return False
+        bias_before = self.bias
+        z_lag, z_rebound, action, new_bias = self._settle_bias_update(native_mean, native_var, noisy_mean, noisy_var)
+        self.bias = new_bias
+        self.last_window = MossAdaptiveWindowStats(
+            window_index=self.settled_windows + 1,
+            native_clean_count=self.window_native_count,
+            native_clean_mean=native_mean,
+            native_clean_var=native_var,
+            mix_clean_count=self.window_mix_count,
+            mix_clean_mean=mix_mean,
+            mix_clean_var=mix_var,
+            noisy_count=self.window_noisy_count,
+            noisy_mean=noisy_mean,
+            noisy_var=noisy_var,
+            z_lag=z_lag,
+            z_rebound=z_rebound,
+            action=action,
+            bias_before=bias_before,
+            bias_after=new_bias,
+        )
+        self.prev_native_clean_mean = native_mean
+        self.prev_native_clean_var = native_var
+        self.prev_native_clean_count = self.window_native_count
+        self.prev_noisy_mean = noisy_mean
+        self.prev_noisy_var = noisy_var
+        self.prev_noisy_count = self.window_noisy_count
+        self.window_native_count = 0
+        self.window_native_log_sum = 0.0
+        self.window_native_log_sq_sum = 0.0
+        self.window_mix_count = 0
+        self.window_mix_log_sum = 0.0
+        self.window_mix_log_sq_sum = 0.0
         self.window_noisy_count = 0
+        self.window_noisy_log_sum = 0.0
+        self.window_noisy_log_sq_sum = 0.0
         self.settled_windows += 1
         return True
 
@@ -426,11 +582,18 @@ class MossCleanEndTracker:
             return self.adaptive_state.ema_noisy
         return self._ema_noisy
 
-    def record(self, sigmas: torch.Tensor, per_sample_loss: torch.Tensor) -> bool:
+    def record(self, sigmas: torch.Tensor, per_sample_loss: torch.Tensor, mixture_mask: torch.Tensor | None = None) -> bool:
         sigma_values = sigmas.detach().to("cpu", torch.float64).reshape(-1)
         loss_values = per_sample_loss.detach().to("cpu", torch.float64).reshape(-1)
         if int(sigma_values.numel()) != int(loss_values.numel()):
             raise ValueError("per_sample_loss 与 sigmas 的样本数必须一致")
+        if mixture_mask is None:
+            mixture_values = [False] * int(sigma_values.numel())
+        else:
+            mask_values = mixture_mask.detach().to("cpu", torch.bool).reshape(-1)
+            if int(mask_values.numel()) != int(sigma_values.numel()):
+                raise ValueError("per_sample_loss 与 mixture_mask 的样本数必须一致")
+            mixture_values = mask_values.tolist()
         finite_mask = torch.isfinite(sigma_values) & torch.isfinite(loss_values)
         valid_sigmas = sigma_values[finite_mask]
         self.window_samples += int(valid_sigmas.numel())
@@ -438,7 +601,7 @@ class MossCleanEndTracker:
         sigma_list = sigma_values.tolist()
         loss_list = loss_values.tolist()
         if self.adaptive_state is not None:
-            return self.adaptive_state._observe_values(loss_list, sigma_list)
+            return self.adaptive_state._observe_values(loss_list, sigma_list, mixture_values)
         for loss_value, sigma in zip(loss_list, sigma_list, strict=True):
             if not (math.isfinite(loss_value) and math.isfinite(sigma)):
                 continue
@@ -483,4 +646,30 @@ def format_moss_sigma_log(
         f"[MOSS sigma] step={step}/{total_steps} epoch={epoch} p={progress:.3f} mode={mode} "
         f"target={target:.3f} actual={actual:.3f} breathe={breathe} bias={bias:+.3f} "
         f"L_clean={format_loss(l_clean)} L_noisy={format_loss(l_noisy)}"
+    )
+
+
+def format_moss_adaptive_window_log(stats: MossAdaptiveWindowStats) -> str:
+    """格式化 auto_adaptive v2 的 [MOSS adaptive] 单窗口充分统计量日志，供离线回放校准。"""
+
+    def format_value(value: float | None, digits: int = 4) -> str:
+        if value is None or not math.isfinite(value):
+            return "N/A"
+        return f"{value:.{digits}f}"
+
+    def format_z(value: float | None) -> str:
+        if value is None or not math.isfinite(value):
+            return "N/A"
+        return f"{value:+.2f}"
+
+    return (
+        f"[MOSS adaptive] window={stats.window_index} "
+        f"n_native={stats.native_clean_count} mean_native={format_value(stats.native_clean_mean)} "
+        f"var_native={format_value(stats.native_clean_var)} "
+        f"n_mix={stats.mix_clean_count} mean_mix={format_value(stats.mix_clean_mean)} "
+        f"var_mix={format_value(stats.mix_clean_var)} "
+        f"n_noisy={stats.noisy_count} mean_noisy={format_value(stats.noisy_mean)} "
+        f"var_noisy={format_value(stats.noisy_var)} "
+        f"z_lag={format_z(stats.z_lag)} z_rebound={format_z(stats.z_rebound)} "
+        f"action={stats.action} bias={stats.bias_before:+.3f}->{stats.bias_after:+.3f}"
     )

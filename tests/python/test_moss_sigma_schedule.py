@@ -1,14 +1,15 @@
-"""MOSS Clean-end 噪声调度与混合采样契约测试 — 采样、进度曲线、配置回退、自适应窗口与日志。
+"""MOSS Clean-end 噪声调度与混合采样契约测试 — 采样、进度曲线、配置回退、自适应 v2 窗口与日志。
 
 被测对象：lib.moss_sigma_schedule 的 sample_moss_sigmas / resolve_moss_clean_end_share /
 resolve_step_clean_end / parse_moss_sigma_schedule_config / MossAdaptiveCleanEndState /
-MossCleanEndTracker / format_moss_sigma_log。
-覆盖边界：clean_end_share 确定性、目标占比精度与下界、单次 1% uniform、None 与旧实现逐元素一致；
-旧四段曲线端点与中点、短训压缩、自定义 min/max 夹取；按 epoch 循环曲线的四阶段比例、周期性、
-循环 epoch 配置解析（默认 2、0 回旧曲线、非整数回退、越界夹取）；呼吸回拉的区间/门槛/周期；
-自适应窗口 >=16 样本结算、首窗建基线、非有限丢弃、阈值方向、bias 硬限幅与先加后夹；
-bias 只在抬升/精修期生效、结构期与冷却期不泄漏；tracker actual 占比只统计有限样本；
-非法配置回退与告警；日志行字段与缺失桶 N/A。
+MossCleanEndTracker / format_moss_sigma_log / format_moss_adaptive_window_log。
+覆盖边界：clean_end_share 确定性、目标占比精度与下界、单次 1% uniform、None 与旧实现逐元素一致、
+低噪声分量 mask 不改变随机流；旧四段曲线端点与中点、短训压缩、自定义 min/max 夹取；
+按 epoch 循环曲线的四阶段比例、周期性、循环 epoch 配置解析（默认 2、0 回旧曲线、非整数回退、越界夹取）；
+呼吸回拉的区间/门槛/周期；自适应 v2 固定分桶（原生 clean / 混合 clean / noisy）、原生 clean 与 noisy
+各 >=16 样本结算、混合 clean 不满足控制桶门槛、首窗建基线、log loss 效应量与 z 双门控、高方差拦截、
+置信度比例步长、衰减泄漏、非有限丢弃、bias 硬限幅与先加后夹、bias 只在抬升/精修期生效、
+tracker actual 占比只统计有限样本与 mask 透传、窗口充分统计量日志；非法配置回退与告警。
 测试约束：仅 CPU、轻量张量、不加载真实权重。
 """
 
@@ -27,9 +28,11 @@ from lib.moss_sigma_schedule import (
     MOSS_CLEAN_END_SHARE_FLOOR,
     MOSS_NATIVE_CLEAN_END_SHARE,
     MossAdaptiveCleanEndState,
+    MossAdaptiveWindowStats,
     MossCleanEndTracker,
     MossSigmaScheduleConfig,
     _sample_moss_logit_normal,
+    format_moss_adaptive_window_log,
     format_moss_sigma_log,
     parse_moss_sigma_schedule_config,
     resolve_moss_clean_end_share,
@@ -83,6 +86,21 @@ class MossSigmaSamplingTest(unittest.TestCase):
         native = sample_moss_sigmas(1024, "cpu", torch.Generator().manual_seed(55))
         at_native = sample_moss_sigmas(1024, "cpu", torch.Generator().manual_seed(55), MOSS_NATIVE_CLEAN_END_SHARE)
         self.assertTrue(bool(torch.equal(native, at_native)))
+
+    def test_return_mixture_mask_preserves_rng_and_marks_component(self):
+        reference = sample_moss_sigmas(4096, "cpu", torch.Generator().manual_seed(31), 0.38)
+        self.assertIsInstance(reference, torch.Tensor)
+        masked_sigmas, mask = sample_moss_sigmas(4096, "cpu", torch.Generator().manual_seed(31), 0.38, return_mixture_mask=True)
+        self.assertTrue(bool(torch.equal(reference, masked_sigmas)))
+        self.assertEqual(mask.dtype, torch.bool)
+        q = (0.38 - MOSS_NATIVE_CLEAN_END_SHARE) / (1.0 - MOSS_NATIVE_CLEAN_END_SHARE)
+        self.assertLess(abs(float(mask.float().mean()) - q), 0.02)
+        # 最外层 1% uniform 可能改写少量混合分量的最终 sigma，其余 mask 样本应保持低噪声。
+        self.assertGreater(float((masked_sigmas[mask] <= 0.5).float().mean()), 0.98)
+        native_sigmas, native_mask = sample_moss_sigmas(256, "cpu", torch.Generator().manual_seed(55), MOSS_NATIVE_CLEAN_END_SHARE, return_mixture_mask=True)
+        expected_native = sample_moss_sigmas(256, "cpu", torch.Generator().manual_seed(55), MOSS_NATIVE_CLEAN_END_SHARE)
+        self.assertTrue(bool(torch.equal(native_sigmas, expected_native)))
+        self.assertFalse(bool(native_mask.any()))
 
     def test_none_path_uses_pure_logit_normal_when_uniform_disabled(self):
         with patch("lib.moss_sigma_schedule.MOSS_SIGMA_UNIFORM", 0.0):
@@ -306,54 +324,133 @@ class MossSigmaStepAndBreatheTest(unittest.TestCase):
 
 class MossAdaptiveStateTest(unittest.TestCase):
     @staticmethod
-    def _batch(clean: list[float], noisy: list[float]) -> tuple[torch.Tensor, torch.Tensor]:
-        losses = torch.tensor(clean + noisy, dtype=torch.float32)
-        sigmas = torch.tensor([0.3] * len(clean) + [0.8] * len(noisy), dtype=torch.float32)
-        return losses, sigmas
+    def _batch(clean: list[float], noisy: list[float], mix_clean: list[float] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mix_values = mix_clean or []
+        losses = torch.tensor(clean + mix_values + noisy, dtype=torch.float64)
+        sigmas = torch.tensor([0.3] * (len(clean) + len(mix_values)) + [0.8] * len(noisy), dtype=torch.float64)
+        mixture_mask = torch.tensor([False] * len(clean) + [True] * len(mix_values) + [False] * len(noisy), dtype=torch.bool)
+        return losses, sigmas, mixture_mask
 
-    def _settle_window(self, state: MossAdaptiveCleanEndState, clean_mean: float, noisy_mean: float) -> bool:
-        clean_losses = [clean_mean] * 16
-        noisy_losses = [noisy_mean] * 16
-        return state.observe(*self._batch(clean_losses, noisy_losses))
+    def _settle_lists(
+        self, state: MossAdaptiveCleanEndState, clean_losses: list[float], noisy_losses: list[float], mix_losses: list[float] | None = None
+    ) -> bool:
+        return state.observe(*self._batch(clean_losses, noisy_losses, mix_losses))
+
+    def _settle_window(self, state: MossAdaptiveCleanEndState, clean_mean: float, noisy_mean: float, mix_mean: float | None = None) -> bool:
+        mix_losses = [mix_mean] * 16 if mix_mean is not None else None
+        return self._settle_lists(state, [clean_mean] * 16, [noisy_mean] * 16, mix_losses)
 
     def test_window_requires_both_buckets_at_least_16_samples(self):
         state = MossAdaptiveCleanEndState()
-        losses, sigmas = self._batch([1.0] * 15, [1.0] * 20)
-        self.assertFalse(state.observe(losses, sigmas))
+        losses, sigmas, mask = self._batch([1.0] * 15, [1.0] * 20)
+        self.assertFalse(state.observe(losses, sigmas, mask))
         self.assertEqual(state.settled_windows, 0)
-        losses, sigmas = self._batch([1.0], [])
-        self.assertTrue(state.observe(losses, sigmas))
+        losses, sigmas, mask = self._batch([1.0], [])
+        self.assertTrue(state.observe(losses, sigmas, mask))
         self.assertEqual(state.settled_windows, 1)
         self.assertEqual(state.bias, 0.0)
-        self.assertEqual(state.prev_clean, 1.0)
-        self.assertEqual(state.prev_noisy, 1.0)
+        self.assertAlmostEqual(state.prev_native_clean_mean, 0.0)
+        self.assertAlmostEqual(state.prev_noisy_mean, 0.0)
         self.assertEqual(state.window_clean_count, 0)
         self.assertEqual(state.window_noisy_count, 0)
+
+    def test_mix_clean_samples_do_not_satisfy_native_clean_window(self):
+        state = MossAdaptiveCleanEndState()
+        losses, sigmas, mask = self._batch([1.0] * 15, [1.0] * 16, [2.0] * 16)
+        self.assertFalse(state.observe(losses, sigmas, mask))
+        self.assertEqual(state.window_native_count, 15)
+        self.assertEqual(state.window_mix_count, 16)
+        self.assertEqual(state.window_noisy_count, 16)
+        losses, sigmas, mask = self._batch([1.0], [])
+        self.assertTrue(state.observe(losses, sigmas, mask))
+        stats = state.last_window
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats.native_clean_count, 16)
+        self.assertEqual(stats.mix_clean_count, 16)
+        self.assertAlmostEqual(stats.mix_clean_mean, math.log(2.0))
+        self.assertAlmostEqual(stats.native_clean_mean, 0.0)
+        self.assertEqual(stats.action, "baseline")
 
     def test_first_window_sets_baseline_without_bias(self):
         state = MossAdaptiveCleanEndState()
         self.assertTrue(self._settle_window(state, 1.0, 1.0))
         self.assertEqual(state.bias, 0.0)
-        self.assertEqual(state.prev_clean, 1.0)
-        self.assertEqual(state.prev_noisy, 1.0)
+        stats = state.last_window
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats.action, "baseline")
+        self.assertIsNone(stats.z_lag)
+        self.assertIsNone(stats.z_rebound)
+        self.assertAlmostEqual(state.prev_native_clean_mean, 0.0)
+        self.assertAlmostEqual(state.prev_noisy_mean, 0.0)
 
     def test_noisy_rebound_decreases_bias(self):
         state = MossAdaptiveCleanEndState()
         self._settle_window(state, 1.0, 1.0)
         self.assertTrue(self._settle_window(state, 0.90, 1.06))
         self.assertAlmostEqual(state.bias, -0.02)
+        self.assertEqual(state.last_window.action, "down")
 
     def test_clean_improving_slower_increases_bias(self):
         state = MossAdaptiveCleanEndState()
         self._settle_window(state, 1.0, 1.0)
         self.assertTrue(self._settle_window(state, 1.04, 1.0))
         self.assertAlmostEqual(state.bias, 0.015)
+        self.assertEqual(state.last_window.action, "up")
 
-    def test_neutral_window_keeps_bias(self):
+    def test_effect_gate_blocks_small_log_changes(self):
         state = MossAdaptiveCleanEndState()
         self._settle_window(state, 1.0, 1.0)
-        self.assertTrue(self._settle_window(state, 0.95, 0.95))
+        self.assertTrue(self._settle_window(state, 1.02, 1.0))
+        self.assertEqual(state.last_window.action, "hold")
         self.assertEqual(state.bias, 0.0)
+
+        state = MossAdaptiveCleanEndState()
+        self._settle_window(state, 1.0, 1.0)
+        self.assertTrue(self._settle_window(state, 1.0, 1.04))
+        self.assertEqual(state.last_window.action, "hold")
+        self.assertEqual(state.bias, 0.0)
+
+    def test_variance_and_z_gate_block_noisy_rebound(self):
+        state = MossAdaptiveCleanEndState()
+        clean_losses = [1.0] * 16
+        spread = 0.7
+        base_logs = [spread if index % 2 == 0 else -spread for index in range(16)]
+        base_noisy = [math.exp(value) for value in base_logs]
+        shifted_noisy = [math.exp(value + 0.06) for value in base_logs]
+        self.assertTrue(self._settle_lists(state, clean_losses, base_noisy))
+        self.assertTrue(self._settle_lists(state, clean_losses, shifted_noisy))
+        stats = state.last_window
+        self.assertIsNotNone(stats)
+        self.assertIsNotNone(stats.z_rebound)
+        self.assertLess(abs(stats.z_rebound), 2.0)
+        self.assertEqual(stats.action, "hold")
+        self.assertEqual(state.bias, 0.0)
+
+    def test_proportional_confidence_update_below_max_step(self):
+        state = MossAdaptiveCleanEndState()
+        half_spread = math.sqrt(0.006)
+        base_logs = [half_spread if index % 2 == 0 else -half_spread for index in range(16)]
+        base_losses = [math.exp(value) for value in base_logs]
+        shifted_clean = [math.exp(value + 0.1) for value in base_logs]
+        self.assertTrue(self._settle_lists(state, base_losses, base_losses))
+        self.assertTrue(self._settle_lists(state, shifted_clean, base_losses))
+        stats = state.last_window
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats.action, "up")
+        self.assertIsNotNone(stats.z_lag)
+        self.assertGreater(stats.z_lag, 2.0)
+        self.assertLess(stats.z_lag, 4.0)
+        self.assertAlmostEqual(state.bias, 0.005, places=3)
+        self.assertLess(state.bias, state.step_up_max)
+
+    def test_decay_leaks_bias_without_evidence(self):
+        state = MossAdaptiveCleanEndState()
+        self._settle_window(state, 1.0, 1.0)
+        self._settle_window(state, 1.04, 1.0)
+        self.assertAlmostEqual(state.bias, 0.015)
+        self.assertTrue(self._settle_window(state, 0.95, 0.95))
+        self.assertEqual(state.last_window.action, "hold")
+        self.assertAlmostEqual(state.bias, 0.015 * 0.95)
 
     def test_bias_hard_clamp(self):
         state = MossAdaptiveCleanEndState()
@@ -377,12 +474,14 @@ class MossAdaptiveStateTest(unittest.TestCase):
         sigmas = torch.tensor([0.3] * 16 + [0.2, 0.2], dtype=torch.float32)
         self.assertFalse(state.observe(losses, sigmas))
         self.assertEqual(state.window_clean_count, 16)
+        self.assertEqual(state.window_native_count, 16)
         self.assertEqual(state.ema_clean, 1.0)
-        losses, sigmas = self._batch([], [1.0] * 16 + [0.5])
+        losses = torch.tensor([1.0] * 16 + [0.5], dtype=torch.float32)
+        sigmas = torch.tensor([0.8] * 17, dtype=torch.float32)
         sigmas[-1] = float("nan")
         self.assertTrue(state.observe(losses, sigmas))
         self.assertEqual(state.settled_windows, 1)
-        self.assertEqual(state.prev_noisy, 1.0)
+        self.assertAlmostEqual(state.prev_noisy_mean, 0.0)
         self.assertEqual(state.window_noisy_count, 0)
 
     def test_ema_updates_per_finite_sample(self):
@@ -397,15 +496,21 @@ class MossAdaptiveStateTest(unittest.TestCase):
         state = MossAdaptiveCleanEndState()
         with self.assertRaises(ValueError):
             state.observe(torch.tensor([1.0, 2.0]), torch.tensor([0.3]))
+        with self.assertRaises(ValueError):
+            state.observe(torch.tensor([1.0, 2.0]), torch.tensor([0.3, 0.8]), torch.tensor([False]))
 
-    def test_reset_clears_state(self):
-        state = MossAdaptiveCleanEndState()
+    def test_reset_clears_state_and_keeps_parameters(self):
+        state = MossAdaptiveCleanEndState(z_threshold=1.25, decay=0.5)
         self._settle_window(state, 1.0, 1.0)
         self._settle_window(state, 0.9, 1.1)
         state.reset()
+        self.assertEqual(state.z_threshold, 1.25)
+        self.assertEqual(state.decay, 0.5)
         self.assertEqual(state.bias, 0.0)
-        self.assertIsNone(state.prev_clean)
+        self.assertIsNone(state.prev_native_clean_mean)
+        self.assertIsNone(state.prev_noisy_mean)
         self.assertIsNone(state.ema_clean)
+        self.assertIsNone(state.last_window)
         self.assertEqual(state.settled_windows, 0)
 
 
@@ -445,10 +550,25 @@ class MossCleanEndTrackerAndLogTest(unittest.TestCase):
         self.assertEqual(tracker.ema_noisy, state.ema_noisy)
         self.assertAlmostEqual(tracker.ema_clean, 1.0)
 
+    def test_tracker_forwards_mixture_mask_to_adaptive_state(self):
+        state = MossAdaptiveCleanEndState()
+        tracker = MossCleanEndTracker(state)
+        losses = torch.ones(48, dtype=torch.float32)
+        sigmas = torch.tensor([0.3] * 32 + [0.8] * 16, dtype=torch.float32)
+        mask = torch.tensor([False] * 16 + [True] * 16 + [False] * 16, dtype=torch.bool)
+        self.assertTrue(tracker.record(sigmas, losses, mask))
+        stats = state.last_window
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats.native_clean_count, 16)
+        self.assertEqual(stats.mix_clean_count, 16)
+        self.assertEqual(stats.noisy_count, 16)
+
     def test_tracker_mismatched_lengths_raise(self):
         tracker = MossCleanEndTracker()
         with self.assertRaises(ValueError):
             tracker.record(torch.tensor([0.2, 0.8]), torch.tensor([1.0]))
+        with self.assertRaises(ValueError):
+            tracker.record(torch.tensor([0.2, 0.8]), torch.tensor([1.0, 2.0]), torch.tensor([False]))
 
     def test_format_log_line_fields(self):
         line = format_moss_sigma_log(
@@ -468,6 +588,40 @@ class MossCleanEndTrackerAndLogTest(unittest.TestCase):
             line,
             "[MOSS sigma] step=600/1000 epoch=1 p=0.600 mode=auto_progress target=0.380 actual=0.376 breathe=False bias=+0.000 L_clean=0.0412 L_noisy=0.0685",
         )
+
+    def test_format_adaptive_window_log_sufficient_stats(self):
+        stats = MossAdaptiveWindowStats(
+            window_index=2,
+            native_clean_count=16,
+            native_clean_mean=-0.1,
+            native_clean_var=0.02,
+            mix_clean_count=0,
+            mix_clean_mean=None,
+            mix_clean_var=0.0,
+            noisy_count=16,
+            noisy_mean=-0.05,
+            noisy_var=0.03,
+            z_lag=2.5,
+            z_rebound=0.4,
+            action="up",
+            bias_before=0.0,
+            bias_after=0.005,
+        )
+        self.assertEqual(
+            format_moss_adaptive_window_log(stats),
+            "[MOSS adaptive] window=2 n_native=16 mean_native=-0.1000 var_native=0.0200 "
+            "n_mix=0 mean_mix=N/A var_mix=0.0000 n_noisy=16 mean_noisy=-0.0500 var_noisy=0.0300 "
+            "z_lag=+2.50 z_rebound=+0.40 action=up bias=+0.000->+0.005",
+        )
+
+    def test_format_adaptive_window_log_baseline_na_z(self):
+        state = MossAdaptiveCleanEndState()
+        state.observe(torch.ones(32, dtype=torch.float32), torch.tensor([0.3] * 16 + [0.8] * 16, dtype=torch.float32))
+        line = format_moss_adaptive_window_log(state.last_window)
+        self.assertIn("window=1", line)
+        self.assertIn("action=baseline", line)
+        self.assertIn("z_lag=N/A", line)
+        self.assertIn("z_rebound=N/A", line)
 
     def test_format_log_missing_buckets_are_na(self):
         line = format_moss_sigma_log(

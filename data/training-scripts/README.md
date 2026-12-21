@@ -24,17 +24,29 @@
 
 NF4 block swap 的 Params4bit CUDA 交换复用 GPU 槽位与 pinned CPU 槽位，但只覆盖 `weight.data`，`quant_state` 仍逐次搬运；pinned 槽位随模块保留，模块驻留 GPU 时其中是旧副本。槽位复用前的 1024² 20 步实测为净负收益（swap8 比 swap0 多约 1.0 GiB reserved、慢 0.4 s/it；768² reserved 多约 0.9 GiB）；复用后的全模型显存/速度尚无落库基准，暂仍推荐 `[network] moss_blocks_to_swap = 0`。
 
+## Loss 与 weighting（`[training]` 段）
+
+MOSS 与 Krea2 共用 `resolve_flow_loss_settings` 解析以下键，Anima 沿用相同默认值；MOSS 与 Krea2 当前训练页不生成这些键，需在 TOML 手写时生效。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `loss_type` | `l2` | `l2` / `l1` / `huber` / `smooth_l1`；未知值报错 |
+| `huber_c` | `0.1` | Huber / smooth_l1 基准阈值，必须为正有限数；指数调度下等价于 `huber_c ** sigma` |
+| `huber_scale` | `1.0` | 阈值缩放，必须为正有限数 |
+| `huber_schedule` | `exponential` | `exponential`（兼容 `exp` 别名）/ `constant`；大小写与空白归一，其他值报错 |
+| `weighting_scheme` | `uniform` | `uniform` / `sigma_sqrt` / `cosmap`；`sigma_sqrt` 将 sigma 下界夹到 `0.1`、权重上限 `100`，避免 MOSS 1% uniform 抽到极小 sigma 时 `sigma^-2` 放大到 `1e12` |
+
 ## MOSS Clean-end 噪声调度（`[training]` 段）
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按 `moss_clean_end_cycle_epochs` 循环推进四阶段（默认每 2 个 epoch 一轮：结构 10% 固定 min → 抬升 15% 余弦到 max → 精修 55% 固定 max → 冷却 20% 余弦回 min）；`cycle_epochs=0` 回退单次四段旧曲线（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段，冷却到 `0.28`）；`auto_adaptive` 在其上叠加 ±0.08 限幅的 loss 分桶偏置（实验性；偏置只在抬升期与精修主期生效，结构期与收尾冷却保持曲线本身）。非法值打印 `[WARN]` 回退 `native` |
+| `moss_sigma_schedule` | `native` | `native` 保持原生截断 logit-normal（含 1% uniform，`P(σ≤0.5)≈11.18%`）；`auto_progress` 按 `moss_clean_end_cycle_epochs` 循环推进四阶段（默认每 2 个 epoch 一轮：结构 10% 固定 min → 抬升 15% 余弦到 max → 精修 55% 固定 max → 冷却 20% 余弦回 min）；`cycle_epochs=0` 回退单次四段旧曲线（常规 `0.30/0.55/0.90`，短训 `<200` 步压缩前两段，冷却到 `0.28`）；`auto_adaptive` 在其上叠加 v2 自适应偏置（实验性）：按原生 clean / 低噪声混合 clean / noisy 三个固定分布桶累计未加权 log(loss) 充分统计量，控制信号只用原生 clean 与 noisy（各 `>=16` 个有限样本结算，避免目标占比改变 clean 桶组成造成混杂）；比较连续窗口 log loss 的 Welch 标准误，同时满足效应量（noisy 反弹 `>0.05` / clean 相对退步 `>0.03`）与 `z>2` 才更新；bias 每窗先乘 `0.95` 衰减再按置信度比例加减（单窗上限 `+0.015/-0.02`），硬限幅 `±0.08`；只在抬升期与精修主期生效，结构期与冷却期保持曲线本身。非法值打印 `[WARN]` 回退 `native` |
 | `moss_clean_end_min` | `0.12` | 结构期低噪声目标占比；非数值/非有限回退默认，夹取到 `[0.11, 0.48]` |
 | `moss_clean_end_max` | `0.38` | 精修期低噪声目标占比；同上夹取，`min > max` 自动互换 |
 | `moss_clean_end_cycle_epochs` | `2` | 自动进度循环周期（epoch），整数 `0..100`；`0` = 关闭循环回退单次四段旧曲线；单轮步数按 `round(total_steps * cycle_epochs / max_epochs)` 换算；非整数回退默认，越界夹取并告警 |
 | `moss_clean_end_breathe` | `true` | 精修主期周期回拉（`period=max(20, 15% 窗口步数)`、`len=max(4, 4%)`，门槛 `total_steps>=150` 或 `total_steps*effective_batch>=1200`；循环模式下窗口步数为单轮步数） |
 
-低噪声分量用 Kumaraswamy(1.8, 1.4) 映射到 `[0.02, 0.50]`，按闭式概率 `q=(r_target-0.1079)/(1-0.1079)` 替换原生样本，最外层仍只叠加一次 1% uniform。调度与训练日志每 `max(50, total_steps//10)` 步及每个 epoch 结束打印 `[MOSS sigma] step=... target=... actual=... L_clean=... L_noisy=...`；分桶 loss 取乘 weighting 之前的逐样本未加权值，非有限样本丢弃。训练页「噪声调度（Clean-end）」默认选 `native`，切到自动模式后才展示占比、循环周期与呼吸回拉；启动日志 `[INFO] sigma schedule` 同步打印 `cycle_epochs`。
+低噪声分量用 Kumaraswamy(1.8, 1.4) 映射到 `[0.02, 0.50]`，按闭式概率 `q=(r_target-0.1079)/(1-0.1079)` 替换原生样本，最外层仍只叠加一次 1% uniform；`sample_moss_sigmas(..., return_mixture_mask=True)` 额外返回低噪声分量 mask（不改变随机流），供 `auto_adaptive` 分桶。调度与训练日志每 `max(50, total_steps//10)` 步及每个 epoch 结束打印 `[MOSS sigma] step=... target=... actual=... L_clean=... L_noisy=...`；分桶 loss 取乘 weighting 之前的逐样本未加权值，非有限样本丢弃。`auto_adaptive` 每完成一个控制窗口额外打印 `[MOSS adaptive] window=... n_native=... mean_native=... var_native=... n_mix=... mean_mix=... var_mix=... n_noisy=... mean_noisy=... var_noisy=... z_lag=... z_rebound=... action=... bias=...->...`（count/mean/var 为 log loss 充分统计量，供离线回放校准）。训练页「噪声调度（Clean-end）」默认选 `native`，切到自动模式后才展示占比、循环周期与呼吸回拉；启动日志 `[INFO] sigma schedule` 同步打印 `cycle_epochs`。
 
 ## MOSS 残差稳定性（`[training]` 段）
 

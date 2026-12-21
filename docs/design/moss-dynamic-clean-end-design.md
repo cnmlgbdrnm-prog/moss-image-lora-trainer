@@ -112,23 +112,52 @@ p_local     = clamp(local_step / cycle_steps, 0, 1)
 - 注意 `detail_start * window_steps` 用浮点再截断取整，与阶段边界 `p < detail_start` 在极端步数可能相差 1 步，属可接受离散化。
 - 循环模式下冷却期本身会回落到 `r_min`，breathe 仍保留为精修主期内的可选短回拉（UI 可关闭）。
 
-## 6. `auto_adaptive` 闭环偏置
+## 6. `auto_adaptive` 闭环偏置（v2）
 
 状态类 `MossAdaptiveCleanEndState`：
 
-- 入桶样本：`sigma_tracker.record(sigmas, per_sample_loss)` 传入的是 `conditional_loss(...).mean(dim=1..)` 之后、乘 `weighting` **之前**的逐样本 loss；sigma 与 loss 任一非有限的样本直接丢弃。
-- 分桶：`σ ≤ 0.5` → clean，否则 noisy。
-- 翻滚窗口：两桶各自累计 `(sum, count)`；只有**两桶样本数都 >= 16** 时结算一次：
-  - 首窗：仅写入 `prev_clean/prev_noisy` 基线，不调 bias。
-  - 后续窗：
-    - `rel_clean = (m_clean - prev_clean) / max(prev_clean, 1e-6)`
-    - `rel_noisy = (m_noisy - prev_noisy) / max(prev_noisy, 1e-6)`
-    - `rel_noisy > 0.05` → `bias -= 0.02`
-    - 否则 `rel_clean - rel_noisy > 0.03` → `bias += 0.015`
-    - 否则不变
-  - 更新 `prev_*` 并清零两桶窗口，`settled_windows += 1`。
-  - 每次调整后 `bias = clamp(bias, -0.08, +0.08)`。
-- 日志 EMA：`ema_clean/ema_noisy` 按每个有限样本更新（`α=0.95`，首样本直接赋值）；只用于日志展示，不参与判据。非 adaptive 模式下 tracker 也有同公式的独立 EMA。
+### 6.1 输入与固定分布分桶
+
+- 训练循环在 `auto_adaptive` 下调用 `sample_moss_sigmas(..., return_mixture_mask=True)`，同时得到最终 `sigmas` 与低噪声分量 mask；mask 只标记样本是否来自 Kumaraswamy 低噪声分量，不改变随机数抽取次数/顺序，最外层 1% uniform 仍可能改写最终 sigma。
+- `sigma_tracker.record(sigmas, per_sample_loss, mixture_mask)` 传入的是 `conditional_loss(...).mean(dim=1..)` 之后、乘 `weighting` **之前**的逐样本 loss；sigma 与 loss 任一非有限的样本直接丢弃。
+- 三个固定分布桶（`log_loss = log(max(loss, 1e-8))`，每桶累计 `count / sum / sum_sq` 求均值与样本方差）：
+  - `native_clean`：`σ ≤ 0.5` 且 `mixture_mask=False`
+  - `mix_clean`：`σ ≤ 0.5` 且 `mixture_mask=True`
+  - `noisy`：`σ > 0.5`
+- **控制信号只使用 `native_clean` 与 `noisy`，`mix_clean` 只做充分统计量记录与离线回放。** 原因：目标占比 `r` 变化会改变 clean 桶中低噪声分量占比 `q/r`（`r=0.12` 时约 11.3%，`r=0.38` 时约 80.3%）；若把 `mix_clean` 并入控制桶，`L_clean` 均值会因组成变化而漂移，形成“偏置改 r → 桶组成变 → loss 均值变 → 偏置继续改”的混杂反馈。`native_clean` 与 `noisy` 的条件分布不随 `q` 改变。
+
+### 6.2 窗口结算
+
+- `native_clean` 与 `noisy` 各自累计到 `>=16` 个有限样本才结算一次；`mix_clean` 不参与结算门槛。
+- 首窗只写入 `prev_native_clean_*` / `prev_noisy_*` 基线，`action=baseline`，不调 bias。
+- 后续窗口比较相邻窗口的 log loss 均值变化：
+
+```text
+Δμ_b = μ_b(k) - μ_b(k-1)
+SE_b = sqrt(var_b(k)/n_b(k) + var_b(k-1)/n_b(k-1) + 1e-12)
+z_rebound = Δμ_noisy / SE_noisy
+gap = Δμ_native - Δμ_noisy
+z_lag = gap / sqrt(SE_native^2 + SE_noisy^2)
+```
+
+- 双门控（效应量 + 统计置信度）：
+  - 优先判断 noisy 反弹：`Δμ_noisy > 0.05` 且 `z_rebound > 2.0` → `action=down`；
+  - 否则若 native clean 相对退步/进步更慢：`gap > 0.03` 且 `z_lag > 2.0` → `action=up`；
+  - 否则 `action=hold`。
+- 比例步长与衰减泄漏：
+
+```text
+step = min(step_max, 0.01 * (z - 2.0))
+bias_next = clamp(0.95 * bias_prev ± step, -0.08, +0.08)
+step_up_max = 0.015, step_down_max = 0.02
+```
+
+- 即使 `hold`，bias 也按 `0.95` 衰减，避免一次误触发永久保留；无新证据时缓慢回零。更新后清零窗口并 `settled_windows += 1`。
+- 构造参数 `window_min_samples / z_threshold / z_gain / decay / step_up_max / step_down_max / rebound_effect / lag_effect / bias_limit` 可注入，供离线回放校准扫描；`reset()` 保留构造参数。
+
+### 6.3 偏置生效范围与展示
+
+- 日志 EMA：`ema_clean/ema_noisy` 仍按所有有限 clean/noisy 样本更新（`α=0.95`，首样本直接赋值），只用于 `[MOSS sigma]` 展示，不参与判据。非 adaptive 模式下 tracker 也有同公式的独立 EMA。
 - 偏置生效范围：**只在当前模式的 ramp + detail 生效**；循环模式为 `p_local ∈ [0.10, 0.80)`，旧曲线为 `p ∈ [0.30, 0.90)`。结构期固定 `r_min`，cooldown 保持曲线本身，偏置不泄漏到这两段。
 - 生效时 `target = clamp(base + bias, r_min, r_max)`；`base` 已含 breathe 回拉。因此 breathe 激活时会以回拉值叠加 bias 再夹取，而非固定 `r_breathe`。
 
@@ -137,6 +166,7 @@ p_local     = clamp(local_step / cycle_steps, 0, 1)
 `MossCleanEndTracker.record`：
 
 - `actual` 占比 = 窗口内 `σ ≤ 0.5` 的样本数 / 窗口内样本数，但**只统计 sigma 与 unweighted loss 均为有限的样本**；非有限样本既不计入分母也不计 clean，避免 NaN 样本把 actual 拉低。
+- `mixture_mask` 与 `sigmas` 长度不一致时抛 `ValueError`；透传给 adaptive state 分桶。
 - `reset_window()` 在每次打印日志后清零（EMA 与 adaptive 状态不清）。
 
 日志触发：每 `max(50, total_steps // 10)` 个优化步 + 每个 epoch 结束。输出：
@@ -145,7 +175,13 @@ p_local     = clamp(local_step / cycle_steps, 0, 1)
 [MOSS sigma] step=600/1000 epoch=1 p=0.600 mode=auto_progress target=0.380 actual=0.376 breathe=False bias=+0.000 L_clean=0.0412 L_noisy=0.0685
 ```
 
-- 缺失或非有限的桶 loss 显示 `N/A`；`bias` 始终带符号三位小数。
+`auto_adaptive` 每个窗口结算时额外输出一行充分统计量日志，供离线回放校准：
+
+```text
+[MOSS adaptive] window=2 n_native=16 mean_native=-0.1000 var_native=0.0200 n_mix=0 mean_mix=N/A var_mix=0.0000 n_noisy=16 mean_noisy=-0.0500 var_noisy=0.0300 z_lag=+2.50 z_rebound=+0.40 action=up bias=+0.000->+0.005
+```
+
+- 缺失或非有限的桶 loss / z 显示 `N/A`；`bias` 始终带符号三位小数；`action` 为 `baseline / up / down / hold`。
 - 训练入口开头打印 `[INFO] sigma schedule: mode=..., min=..., max=..., breathe=..., cycle_epochs=...`。
 
 ## 8. 配置解析（`parse_moss_sigma_schedule_config`）
@@ -162,11 +198,12 @@ p_local     = clamp(local_step / cycle_steps, 0, 1)
 
 - `clean_end_min > clean_end_max`：告警并互换。
 - 返回 `MossSigmaScheduleConfig(mode, clean_end_min, clean_end_max, breathe_enabled, clean_end_cycle_epochs, warnings)`；入口逐条打印 warnings。
-- `auto_progress` 与 `auto_adaptive` 都使用循环主曲线；`auto_adaptive` 只在此基础上叠加限幅 bias。
+- `auto_progress` 与 `auto_adaptive` 都使用循环主曲线；`auto_adaptive` 只在此基础上叠加 v2 限幅 bias。
+- 独立源码包不包含 Electron UI/TOML 构建器；UI 对应配置键为 `moss_clean_end_cycle_epochs` 等五个键。
 
 ## 9. 随机流与续训语义
 
-- 训练循环调用 `sample_moss_sigmas(bsz, device, clean_end_share=target)` 不显式传 generator，使用 PyTorch 全局 RNG；checkpoint sidecar 的 `random_state` 捕获/恢复 Python/NumPy/Torch/CUDA RNG（见 09）。
+- 训练循环调用 `sample_moss_sigmas(bsz, device, clean_end_share=target)` 不显式传 generator，使用 PyTorch 全局 RNG；`auto_adaptive` 传 `return_mixture_mask=True`，mask 与 sigmas 共享同一随机流，不额外消耗随机数；checkpoint sidecar 的 `random_state` 捕获/恢复 Python/NumPy/Torch/CUDA RNG（见 09）。
 - `native` 与 `auto_progress` 续训可逐 bit 复现采样流；`auto_adaptive` 的 `adaptive_state` 与 tracker 不写入 checkpoint，续训从 `bias=0`、空窗口、空 EMA 重新开始，因此轨迹会与不中断训练略有差异。
 - 续训扩大 `max_train_steps` 时 `p = global_step / total_steps` 会回落，与 cosine LR 行为一致；循环模式下单轮步数 `round(total_steps * cycle_epochs / max_epochs)` 也会随 `total_steps` 改变，因此阶段位置会按新总步数重算。日志同时打印 `step/total_steps` 与 `p` 便于判断。
 
@@ -175,15 +212,15 @@ p_local     = clamp(local_step / cycle_steps, 0, 1)
 - 循环比例 `10%/15%/55%/20%`、默认周期 2 epoch、`0.12/0.38`、Kumaraswamy 参数与 adaptive 阈值均为工程先验值；单测验证的是算法不变量（比例、阶段、周期、窗口、边界、丢弃非有限），**训练效果仍需 A/B 验证**：
   - 对照组 `native`、旧单次曲线（`cycle_epochs=0`）与循环 `auto_progress`（默认 2），固定数据/种子/LR/rank/batch/epoch；比较固定验证 prompt 的视觉结果与 `L_clean`/`L_noisy` 趋势（总 loss 会因分布变化漂移，不能直接比较）。
   - 循环周期过短（如 1 epoch）会让结构/冷却只占极少步数、低噪声精修频繁重置；过长则接近旧单次曲线，早停仍看不到精修。默认 2 epoch 是 20 epoch 训练下 10 轮全周期与早停覆盖之间的折中。
-- `auto_adaptive` 在 bs=1 时凑满每桶 16 个样本约需 ~133 步，窗口均值方差大，3pp/5% 阈值可能被随机波动触发；应视为实验性，优先 `auto_progress`。
+- `auto_adaptive` v2 用固定分布桶、log loss、Welch 标准误 z 门控、效应量双门控与 0.95 衰减抑制小样本噪声，但 `native_clean` 只占约 6–10% 样本：bs=1 时单窗可能需要数百步才凑满 16 个样本；仍应视为实验性，优先 `auto_progress`。默认参数（`z_threshold=2.0`、`z_gain=0.01`、`decay=0.95`、`±0.08`）等待真实 `[MOSS adaptive]` 窗口日志离线回放校准后再定论。
 - 强制混合低噪声分量会放大极低噪声区概率（目标 0.38 时 `P(σ≤0.2)` 相对原生约提升一个数量级），过度训练可能偏锐/过拟合，靠 `r_max`、循环冷却与 breathe 缓解。
 
 ## 11. 测试覆盖（`tests/python/test_moss_sigma_schedule.py`）
 
-- 采样：形状/范围/确定性、原生分布高噪声、纯 logit-normal 占比、Kumaraswamy 区间与统计、1% uniform 单次叠加、`None` 向后兼容、非法参数。
+- 采样：形状/范围/确定性、原生分布高噪声、纯 logit-normal 占比、Kumaraswamy 区间与统计、1% uniform 单次叠加、`None` 向后兼容、非法参数、`return_mixture_mask` 不改变随机流且 mask 标记低噪声分量/原生态全 False。
 - 配置：默认值（含 `clean_end_cycle_epochs=2`）、非法模式/布尔回退、数值夹取、循环周期 0/正整数/字符串/非整数/越界夹取、非有限回退、`min > max` 互换、告警内容。
 - 曲线：循环模式 10%/15%/55%/20% 分段、余弦中值、周期性（`step` 与 `step+cycle_steps` 相等）、自定义 min/max；旧曲线 `cycle_epochs=0` 常规/短训分段、余弦连续性、cooldown 夹取、`p` 边界。
 - 单步/呼吸：启用门槛（步数或看图量）、循环内区间限制、单轮周期与长度、跨轮重复触发、`r_breathe` 夹取、bias 限幅、先加后夹、循环模式 bias 只在抬升/精修期生效。
-- 自适应：两桶 >=16 才结算、首窗建基线、noisy 反弹降 bias、clean 进步慢升 bias、EMA 样本级更新、非有限样本丢弃。
-- Tracker/日志：actual 只统计有限样本、窗口清零、缺失桶 `N/A`、格式字段。
-- 训练入口集成：`tests/python/test_moss_train_network.py` 验证 `auto_progress` / `auto_adaptive` 在 `cycle_epochs=1` 时目标按步交替 `0.12/0.38`、`cycle_epochs=0` 回到旧曲线、日志打印 `cycle_epochs`、同一梯度累积组内目标恒定。
+- 自适应 v2：原生 clean/noisy 各 >=16 结算、混合 clean 不计入控制桶门槛但计入充分统计量、首窗 baseline、log loss 效应量拦截、高方差 noisy 反弹被 `|z|<2` 拦截、置信度比例步长小于上限、hold/hold 衰减泄漏、bias 硬限幅、EMA 样本级更新、非有限样本与长度不一致丢弃/报错、reset 保留参数。
+- Tracker/日志：actual 只统计有限样本、窗口清零、mask 透传与长度校验、缺失桶 `N/A`、`[MOSS adaptive]` 充分统计量日志字段。
+- 训练入口集成：`tests/python/test_moss_train_network.py` 验证 `auto_progress` / `auto_adaptive` 在 `cycle_epochs=1` 时目标按步交替 `0.12/0.38`、`cycle_epochs=0` 回到旧曲线、日志打印 `cycle_epochs`、同一梯度累积组内目标恒定、仅 `auto_adaptive` 请求分量 mask、窗口结算打印 `[MOSS adaptive]` 基线行。

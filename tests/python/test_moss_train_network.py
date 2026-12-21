@@ -549,16 +549,18 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
         base_state = entry.MossAdaptiveCleanEndState
 
         class BiasDriftState(base_state):
-            def _observe_values(self, losses, sigma_values):
-                settled = super()._observe_values(losses, sigma_values)
+            def _observe_values(self, losses, sigma_values, mixture_values):
+                settled = super()._observe_values(losses, sigma_values, mixture_values)
                 self.bias = min(0.08, self.bias + 0.01)
                 return settled
 
         targets = []
+        mask_flags = []
         real_sample = entry.sample_moss_sigmas
 
         def record_sample(*args, **kwargs):
             targets.append(kwargs.get("clean_end_share"))
+            mask_flags.append(bool(kwargs.get("return_mixture_mask", False)))
             return real_sample(*args, **kwargs)
 
         with patch.object(entry, "MossAdaptiveCleanEndState", BiasDriftState), patch.object(entry, "sample_moss_sigmas", side_effect=record_sample):
@@ -566,6 +568,30 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
         self.assertEqual(len(targets), 2)
         self.assertIsNotNone(targets[0])
         self.assertEqual(targets[1], targets[0])
+        self.assertEqual(mask_flags, [True, True])
+
+    def test_adaptive_window_log_printed_when_window_settles(self):
+        """auto_adaptive 完成窗口结算时打印 [MOSS adaptive] 充分统计量日志。"""
+        config = self._config(max_train_steps=2, max_train_epochs=1, moss_sigma_schedule="auto_adaptive", moss_clean_end_breathe=False)
+        real_state_cls = entry.MossAdaptiveCleanEndState
+        sample_calls = {"index": 0}
+
+        def fake_sample(batch_size, device, generator=None, clean_end_share=None, *, return_mixture_mask=False):
+            self.assertTrue(return_mixture_mask)
+            index = sample_calls["index"]
+            sample_calls["index"] += 1
+            sigma_value = 0.3 if index == 0 else 0.8
+            sigmas = torch.full((int(batch_size),), sigma_value, device=device, dtype=torch.float32)
+            mask = torch.zeros(int(batch_size), device=device, dtype=torch.bool)
+            return sigmas, mask
+
+        with (
+            patch.object(entry, "MossAdaptiveCleanEndState", lambda: real_state_cls(window_min_samples=1)),
+            patch.object(entry, "sample_moss_sigmas", side_effect=fake_sample),
+        ):
+            output = self._run_train(config)
+        self.assertIn("[MOSS adaptive] window=1", output)
+        self.assertIn("action=baseline", output)
 
     def test_cyclic_clean_end_schedule_propagates_for_both_auto_modes(self):
         """auto_progress/auto_adaptive 均按 cycle_epochs 循环：1 epoch 一轮时 4 步目标交替 0.12/0.38。"""
@@ -582,10 +608,12 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
                 )
                 config["training"]["output_dir"] = os.path.join(self.root, f"out-{mode}")
                 targets = []
+                mask_flags = []
                 real_sample = entry.sample_moss_sigmas
 
-                def record_sample(*args, _targets=targets, _real_sample=real_sample, **kwargs):
+                def record_sample(*args, _targets=targets, _mask_flags=mask_flags, _real_sample=real_sample, **kwargs):
                     _targets.append(kwargs.get("clean_end_share"))
+                    _mask_flags.append(bool(kwargs.get("return_mixture_mask", False)))
                     return _real_sample(*args, **kwargs)
 
                 with patch.object(entry, "sample_moss_sigmas", side_effect=record_sample):
@@ -593,6 +621,7 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
                 self.assertEqual(len(targets), 4)
                 for target, expected in zip(targets, (0.12, 0.38, 0.12, 0.38), strict=True):
                     self.assertAlmostEqual(target, expected)
+                self.assertEqual(mask_flags, [mode == "auto_adaptive"] * 4)
                 self.assertIn("cycle_epochs=1", output)
 
     def test_clean_end_cycle_epochs_zero_keeps_legacy_curve(self):
@@ -619,6 +648,21 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
         for target, expected in zip(targets, (0.12, 0.25, 0.38, 0.38), strict=True):
             self.assertAlmostEqual(target, expected)
         self.assertIn("cycle_epochs=0", output)
+
+    def test_huber_defaults_use_exponential_and_valid_threshold(self):
+        for loss_type in ("huber", "smooth_l1"):
+            with self.subTest(loss_type=loss_type):
+                config = self._config(max_train_steps=1, loss_type=loss_type)
+                captured = []
+                real = entry.get_huber_threshold
+
+                def spy(timesteps, kind, c, scale, schedule, num=1000, _captured=captured, _real=real):
+                    _captured.append((kind, c, scale, schedule))
+                    return _real(timesteps, kind, c, scale, schedule, num)
+
+                with patch.object(entry, "get_huber_threshold", side_effect=spy):
+                    self._run_train(config)
+                self.assertEqual(captured, [(loss_type, 0.1, 1.0, "exponential")])
 
     def test_full_resume_rejects_changed_alpha_but_weights_only_allows_it(self):
         config = self._config(max_train_steps=1)
