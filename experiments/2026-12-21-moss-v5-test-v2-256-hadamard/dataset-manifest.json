@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "datasets": [
+    {
+      "id": "legacy-ad72bf",
+      "imageDir": "E:\\bt\\新建文件夹\\dogma",
+      "conditioningDataDir": "",
+      "repeats": 3,
+      "classTokens": "",
+      "captionExtension": ".json",
+      "captionPrefix": ""
+    },
+    {
+      "id": "772ba703-b6e3-4882-ab00-f9f77d175901",
+      "imageDir": "E:\\bt\\新建文件夹\\RJ01374739\\1000px",
+      "conditioningDataDir": "",
+      "repeats": 2,
+      "classTokens": "",
+      "captionExtension": ".json",
+      "captionPrefix": ""
+    },
+    {
+      "id": "12c4617f-80af-4bae-a952-3af156ea0aee",
+      "imageDir": "E:\\bt\\新建文件夹\\dogma_bridge",
+      "conditioningDataDir": "",
+      "repeats": 3,
+      "classTokens": "",
+      "captionExtension": ".json",
+      "captionPrefix": ""
+    }
+  ]
+}

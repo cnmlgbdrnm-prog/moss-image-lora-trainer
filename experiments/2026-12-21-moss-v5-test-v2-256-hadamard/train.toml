@@ -1,0 +1,67 @@
+[model]
+moss_dit_path = "F:/moss-train/models/MOSS-Image-Base/transformer"
+moss_text_encoder = "F:/moss-train/models/MOSS-Image-Base/text_encoder"
+moss_tokenizer = "F:/moss-train/models/MOSS-Image-Base/tokenizer"
+moss_vae = "F:/moss-train/models/MOSS-Image-Base/vae"
+moss_quant = "nf4"
+moss_text_encoder_quant = "nf4"
+
+[network]
+type = "moss_lora"
+rank = 64
+alpha = 64
+dropout = 0.05
+
+[training]
+output_dir = "E:/bt/模型"
+output_name = "dogma-淫纹 v5测试-v2"
+max_train_epochs = 20
+mixed_precision = "bf16"
+gradient_accumulation_steps = 2
+gradient_checkpointing = true
+max_grad_norm = 0
+save_precision = "fp16"
+max_text_length = 1024
+moss_attention_backend = "sdpa"
+vram_guard_enabled = false
+moss_sigma_schedule = "auto_progress"
+moss_clean_end_min = 0.12
+moss_clean_end_max = 0.38
+moss_clean_end_breathe = true
+moss_clean_end_cycle_epochs = 2
+moss_fp32_residual_in_bf16 = true
+moss_residual_telemetry_interval = 1
+moss_residual_rotation = "hadamard"
+moss_forward_mode = "sequential"
+save_every_n_epochs = 1
+sample_every_n_epochs = 1
+sample_prompts = ["Firefly (Honkai: Star Rail), a young woman with long straight silver hair fading into soft mint-turquoise tips, wearing a mint-green butterfly hairpin and a dark headband. She reclines gracefully on rumpled ivory satin bedding, propped up gently on both elbows with her head tilted, looking directly at the viewer with warm violet-blue eyes and a subtle blush on her cheeks. She wears a minimal dark teal two-piece swimsuit with thin straps resting low across her hipbones, leaving her midriff and flat abdomen completely exposed. Centered vertically on the smooth pale skin of her lower abdomen right above her navel, an intricate dark ym_crest tattoo is stamped flush to the contour of her waist. The crest features a tall vertical spearhead lance with sharp lateral flanges and a hollow diamond core, tapering downward into an elongated segmented tail of descending arrowheads pointing toward her pelvis. Warm golden lamplight from the side softly illuminates the scene, casting gentle warm amber highlights and delicate contours across her ribs and waist, contrasting with the soft neutral shadows on the sheets behind her."]
+sample_negative_prompt = ""
+sample_width = 768
+sample_height = 768
+sample_steps = 50
+sample_cfg = 4
+sample_seed = 42
+
+[dataset]
+train_data_dir = "E:/bt/新建文件夹/dogma"
+dataset_manifest = "D:/新建文件夹/services/data/train-jobs/default/dataset-manifest.json"
+resolution = [256, 256]
+enable_bucket = false
+min_bucket_reso = 256
+max_bucket_reso = 256
+bucket_reso_steps = 16
+bucket_batch_mode = "rollover"
+batch_size = 3
+caption_extension = ".json"
+repeats = 1
+
+[optimizer]
+type = "Muon"
+learning_rate = 0.0003
+
+[lr_scheduler]
+type = "cosine"
+learning_rate = 0.0003
+warmup_steps = 300
+min_lr_ratio = 0

@@ -1,0 +1,67 @@
+[model]
+moss_dit_path = "F:/moss-train/models/MOSS-Image-Base/transformer"
+moss_text_encoder = "F:/moss-train/models/MOSS-Image-Base/text_encoder"
+moss_tokenizer = "F:/moss-train/models/MOSS-Image-Base/tokenizer"
+moss_vae = "F:/moss-train/models/MOSS-Image-Base/vae"
+moss_quant = "nf4"
+moss_text_encoder_quant = "nf4"
+
+[network]
+type = "moss_lora"
+rank = 32
+alpha = 32
+dropout = 0.05
+
+[training]
+output_dir = "E:/bt/模型"
+output_name = "NAI5-1date_512"
+max_train_epochs = 18
+mixed_precision = "bf16"
+gradient_accumulation_steps = 1
+gradient_checkpointing = true
+max_grad_norm = 1.0
+save_precision = "fp16"
+max_text_length = 1024
+moss_attention_backend = "sdpa"
+vram_guard_enabled = false
+moss_sigma_schedule = "auto_progress"
+moss_clean_end_min = 0.12
+moss_clean_end_max = 0.38
+moss_clean_end_breathe = true
+moss_clean_end_cycle_epochs = 1
+moss_fp32_residual_in_bf16 = true
+moss_residual_telemetry_interval = 10
+moss_residual_rotation = "none"
+moss_forward_mode = "sequential"
+save_every_n_epochs = 2
+sample_every_n_epochs = 2
+sample_prompts = ["A semi-realistic anime illustration of a young woman with extremely long, flowing silver-white hair and pale blue eyes, framed from the mid-thigh up in a vertical composition against a plain dark gray background. She stands in a slight three-quarter pose, looking toward the viewer with a calm, closed-mouth smile and softly blushed cheeks. She wears a glossy dark teal halter-neck bikini with thin straps and small gold ring details. Long wavy strands of hair drift around her shoulders, and her fair skin is rendered with soft, even studio lighting and delicate glossy highlights across her collarbones, shoulders, and abdomen. Clean detailed linework, polished digital painting, subtle shadows, high detail."]
+sample_negative_prompt = ""
+sample_width = 512
+sample_height = 896
+sample_steps = 50
+sample_cfg = 4
+sample_seed = 42
+
+[dataset]
+train_data_dir = "E:/bt/新建文件夹/NAI5-1date"
+dataset_manifest = "D:/新建文件夹/services/test-output/scratch/moss-nai5-512/manifest.json"
+resolution = [512, 512]
+enable_bucket = true
+min_bucket_reso = 256
+max_bucket_reso = 768
+bucket_reso_steps = 16
+bucket_batch_mode = "rollover"
+batch_size = 2
+caption_extension = ".txt"
+repeats = 1
+
+[optimizer]
+type = "Muon"
+learning_rate = 0.0002
+
+[lr_scheduler]
+type = "cosine"
+learning_rate = 0.0002
+warmup_steps = 100
+min_lr_ratio = 0

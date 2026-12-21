@@ -1,0 +1,102 @@
+{
+  "output_name": "NAI5-1date_512",
+  "total_steps_expected": 1296,
+  "steps_logged": 1296,
+  "last_step": 1296,
+  "epoch_losses": {
+    "1": 0.827333,
+    "2": 0.811007,
+    "3": 0.779045,
+    "4": 0.76907,
+    "5": 0.754906,
+    "6": 0.761381,
+    "7": 0.740435,
+    "8": 0.739227,
+    "9": 0.760258,
+    "10": 0.736341,
+    "11": 0.746231,
+    "12": 0.716209,
+    "13": 0.735841,
+    "14": 0.720721,
+    "15": 0.716256,
+    "16": 0.728096,
+    "17": 0.728241,
+    "18": 0.73204
+  },
+  "loss": {
+    "first": 0.70572,
+    "last": 0.667853,
+    "min": 0.537327,
+    "max": 1.266501,
+    "mean": 0.7501465663580247
+  },
+  "grad_norm": {
+    "min": 0.0329,
+    "max": 1.9247,
+    "mean": 0.12521427469135804
+  },
+  "lr": {
+    "first": 2e-06,
+    "last": 0.0
+  },
+  "speed": {
+    "min": 6.4,
+    "median": 7.2,
+    "max": 7.9,
+    "count": 1295
+  },
+  "residual": {
+    "telemetry_steps": 130,
+    "nonfinite_steps": 0,
+    "steps_with_hot_layers": 0,
+    "max_hot_layers": 0,
+    "med_crest_min": 841.8,
+    "med_crest_max": 875.7,
+    "med_crest_mean": 862.1169230769231,
+    "max_top_crest": 1244.0,
+    "max_top_peak": 60000.0,
+    "max_top_top8": 88.0,
+    "top_hot_layer_frequency": {
+      "25": 130,
+      "26": 130,
+      "27": 130
+    }
+  },
+  "summary": {
+    "saved_log_entries": [
+      "E:/bt/模型\\NAI5-1date_512_step144_epoch2.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step288_epoch4.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step432_epoch6.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step576_epoch8.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step720_epoch10.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step864_epoch12.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step1008_epoch14.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step1152_epoch16.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_step1296_epoch18.safetensors",
+      "E:/bt/模型\\NAI5-1date_512_final.safetensors"
+    ],
+    "sample_files": [
+      "NAI5-1date_512_step000144_epoch002_00_0.png",
+      "NAI5-1date_512_step000288_epoch004_00_0.png",
+      "NAI5-1date_512_step000432_epoch006_00_0.png",
+      "NAI5-1date_512_step000576_epoch008_00_0.png",
+      "NAI5-1date_512_step000720_epoch010_00_0.png",
+      "NAI5-1date_512_step000864_epoch012_00_0.png",
+      "NAI5-1date_512_step001008_epoch014_00_0.png",
+      "NAI5-1date_512_step001152_epoch016_00_0.png",
+      "NAI5-1date_512_step001296_epoch018_00_0.png"
+    ],
+    "checkpoint_files": [
+      "NAI5-1date_512_final.safetensors",
+      "NAI5-1date_512_step1008_epoch14.safetensors",
+      "NAI5-1date_512_step1152_epoch16.safetensors",
+      "NAI5-1date_512_step1296_epoch18.safetensors",
+      "NAI5-1date_512_step144_epoch2.safetensors",
+      "NAI5-1date_512_step288_epoch4.safetensors",
+      "NAI5-1date_512_step432_epoch6.safetensors",
+      "NAI5-1date_512_step576_epoch8.safetensors",
+      "NAI5-1date_512_step720_epoch10.safetensors",
+      "NAI5-1date_512_step864_epoch12.safetensors"
+    ]
+  }
+}

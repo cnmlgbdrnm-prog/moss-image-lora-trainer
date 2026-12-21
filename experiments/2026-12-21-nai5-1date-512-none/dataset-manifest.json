@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "datasets": [
+    {
+      "id": "nai5-1date",
+      "imageDir": "E:/bt/新建文件夹/NAI5-1date",
+      "conditioningDataDir": "",
+      "repeats": 4,
+      "classTokens": "",
+      "captionExtension": ".txt",
+      "captionPrefix": ""
+    }
+  ]
+}

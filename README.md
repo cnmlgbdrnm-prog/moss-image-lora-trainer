@@ -16,6 +16,7 @@ data/training-scripts/
     ├── moss_nf4.py                # NF4 量化加载
     ├── moss_offload.py            # 激活/block offload
     ├── moss_residual_telemetry.py # 残差流 Top-3 遥测与 42 层字符热力图
+    ├── moss_residual_rotation.py  # 在线 Hadamard 残差正交旋转
     ├── moss_sampling.py           # 预览采样
     ├── moss_sigma_schedule.py     # Clean-end 动态噪声调度（auto_progress / auto_adaptive）
     ├── moss_support.py            # 拓扑扫描、预检与采样工具
@@ -25,8 +26,9 @@ data/training-scripts/
 tests/python/                      # MOSS 相关 Python 单元测试
 docs/
 ├── design/                        # Clean-end 动态调度与残差稳定性设计文档
-├── specs/                         # 架构与分层训练设计规格
+├── specs/                         # 架构、分层训练与 Hadamard 旋转设计规格
 └── plans/                         # 实施计划
+experiments/                       # 脱敏训练日志、逐步指标 CSV 与汇总 JSON
 ```
 
 ## 运行测试
@@ -52,3 +54,7 @@ python -m unittest discover -s tests/python -p "test_moss_*.py"
 - [Checkpoint 与精确续训](docs/design/09-checkpoint-and-resume.md)
 
 历史调研与实施记录保留在 `docs/specs/` 与 `docs/plans/`，与当前代码冲突时以 `docs/design/` 和源码为准。
+
+## 训练实验记录
+
+已同步的脱敏训练日志、配置、逐步指标 CSV 与汇总 JSON 见 [experiments/README.md](experiments/README.md)。
