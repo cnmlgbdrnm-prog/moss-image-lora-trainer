@@ -88,7 +88,7 @@ FLUX.2 VAE ─────►│ latent 缓存：VAE encode → BN → 2×2 patc
 | [02 数据预处理与缓存](02-data-and-cache.md) | 数据集 manifest/分桶、caption、文本编码与缓存、VAE latent 缓存、翻转 | `lib/moss_encoder.py`、`lib/moss_cache.py` |
 | [03 显存守卫、NF4 加载与 Block Swap](03-vram-nf4-and-swap.md) | NF4 流式加载、8 GiB 预算、降级、红线、激活卸载、block swap 与槽位复用 | `lib/moss_nf4.py`、`lib/moss_vram_guard.py`、`lib/moss_offload.py`、`lib/krea2_offloader.py` |
 | [04 LoRA 算法与分层训练](04-lora-algorithms-and-layered.md) | PEFT/LyCORIS、目标拓扑、DoRA（含 NF4）、融合 bypass、锁层/倍率/rank/alpha、优化器 | `lib/moss_lora.py`、`lib/moss_peft_dora.py`、`lib/moss_lycoris_dora.py`、`lib/moss_lycoris_fast.py`、`lib/moss_support.py`、`lib/optimizer.py` |
-| [05 前向模式、注意力与数值精度](05-attention-and-forward-modes.md) | sequential/batched、变长 mask、RoPE、sdpa/cudnn/flash/xformers、fp32 残差修复 | `moss_mmdit.py`、`lib/moss_support.py` |
+| [05 前向模式、注意力与数值精度](05-attention-and-forward-modes.md) | sequential/batched、变长 mask 与 flash varlen、RoPE、sdpa/cudnn/flash/xformers、fp32 残差修复 | `moss_mmdit.py`、`lib/moss_support.py` |
 | [06 动态 Clean-end 噪声调度](moss-dynamic-clean-end-design.md) | native/auto_progress/auto_adaptive、按 epoch 循环四阶段曲线（0 回旧单次曲线）、呼吸回拉、v2 固定分桶/置信度门控 PI 偏置、窗口日志 | `lib/moss_sigma_schedule.py` |
 | [07 残差稳定性与遥测](moss-residual-stability-design.md) | BF16 fp32_residual、42 层统计、相对中位数热力图、Top-3 日志 | `lib/moss_residual_telemetry.py` |
 | [08 预览采样与指标日志](08-preview-sampling-and-metrics.md) | 提示词行内参数、V2 时间表、CFG、实时配置、日志格式、速度口径 | `lib/moss_sampling.py`、`lib/metrics.py` |

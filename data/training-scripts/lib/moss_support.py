@@ -505,6 +505,10 @@ def verify_flash_attention(heads: int, head_dim: int, token_lengths: Sequence[in
         from flash_attn import flash_attn_func
     except ImportError as error:
         raise RuntimeError("flash-attn 注意力后端不可用，请先安装 flash-attn") from error
+    try:
+        from flash_attn import flash_attn_varlen_func
+    except ImportError as error:
+        raise RuntimeError("flash-attn 缺少 flash_attn_varlen_func，无法支持 batched 变长注意力") from error
     if dtype not in (torch.float16, torch.bfloat16):
         raise RuntimeError(f"flash-attn 只支持 fp16/bf16，当前 dtype={dtype}")
     for length in lengths:
@@ -517,6 +521,28 @@ def verify_flash_attention(heads: int, head_dim: int, token_lengths: Sequence[in
             raise RuntimeError(f"MOSS 训练需要 flash-attn，但 length={length} 探测失败: {error}") from error
         finally:
             del query
+        first_length = max(1, length // 2)
+        packed_length = first_length + length
+        cu_seqlens = torch.tensor([0, first_length, packed_length], dtype=torch.int32, device=device)
+        packed = torch.randn(packed_length, int(heads), int(head_dim), device=device, dtype=dtype)
+        try:
+            varlen_output = flash_attn_varlen_func(
+                packed,
+                packed,
+                packed,
+                cu_seqlens,
+                cu_seqlens,
+                length,
+                length,
+                dropout_p=0.0,
+                causal=False,
+            )
+            if varlen_output.shape != packed.shape or not bool(torch.isfinite(varlen_output).all()):
+                raise RuntimeError(f"flash-attn varlen 探针输出异常: length={length}, shape={tuple(varlen_output.shape)}")
+        except (RuntimeError, ValueError, AssertionError) as error:
+            raise RuntimeError(f"MOSS 训练需要 flash-attn varlen，但 length={length} 探测失败: {error}") from error
+        finally:
+            del packed, cu_seqlens
     return "flash"
 
 

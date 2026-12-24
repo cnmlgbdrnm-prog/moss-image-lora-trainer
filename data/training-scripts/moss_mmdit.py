@@ -20,8 +20,9 @@ RoPE `_rotate`、RMSNorm、AdaLN-RMSNorm 调制与 gated residual add，失败�
 且显式开启时生效；显式开启激活卸载后，checkpoint 输入会经 pinned CPU 异步往返
 （大张量按单槽 lookahead 预取，小张量留在 GPU）；
 显式切换到 cuDNN / flash-attn / xformers 后注意力数值与官方 SDPA 路径存在硬件相关差异；
-batched 变长样本的 padding mask 在 cudnn/sdpa 下由 SDPA 处理，flash/xformers 不支持时
-回退 SDPA 并告警一次；block swap 与 sequential 前向仅兼容 batch=1。
+batched 变长样本的 padding mask 在 cudnn/sdpa 下由 SDPA 处理，flash 通过
+`flash_attn_varlen_func` 对有效 token unpad 后计算，xformers 不支持任意 mask 时回退 SDPA
+并告警一次；block swap 与 sequential 前向仅兼容 batch=1。
 fp16 训练强制启用 fp32_residual 修复（bf16 可选开关）：residual 流全程 fp32，
 norm 输出再降到计算精度；它不缩放权重或激活，LoRA 导出与未启用修复的底模保持同一参数化。
 改动上游数值路径会破坏与官方权重的一致性，评审时按契约处理。
@@ -182,6 +183,7 @@ def _rotate(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
 _ATTENTION_BACKEND = "sdpa"
 _XFORMERS_MEMORY_EFFICIENT = None
 _FLASH_ATTN_FUNC = None
+_FLASH_ATTN_VARLEN_FUNC = None
 _FP16_FIX = "none"
 _FP16_FIX_MODES = ("none", "fp32_residual")
 _FORWARD_MODE = "sequential"
@@ -276,12 +278,13 @@ def configure_attention_backend(name: str) -> str:
     cuDNN 由 PyTorch SDPA 提供，flash-attn 需单独安装，二者都只在 CUDA 上可用；
     启动期由调用方按真实形状探测；显式请求不可用后端时抛 RuntimeError，不静默回退。
     """
-    global _ATTENTION_BACKEND, _XFORMERS_MEMORY_EFFICIENT, _FLASH_ATTN_FUNC
+    global _ATTENTION_BACKEND, _XFORMERS_MEMORY_EFFICIENT, _FLASH_ATTN_FUNC, _FLASH_ATTN_VARLEN_FUNC
     backend = str(name).strip().lower()
     if backend == "sdpa":
         _ATTENTION_BACKEND = "sdpa"
         _XFORMERS_MEMORY_EFFICIENT = None
         _FLASH_ATTN_FUNC = None
+        _FLASH_ATTN_VARLEN_FUNC = None
         return "sdpa"
     if backend == "cudnn":
         if not hasattr(SDPBackend, "CUDNN_ATTENTION"):
@@ -293,15 +296,21 @@ def configure_attention_backend(name: str) -> str:
         _ATTENTION_BACKEND = "cudnn"
         _XFORMERS_MEMORY_EFFICIENT = None
         _FLASH_ATTN_FUNC = None
+        _FLASH_ATTN_VARLEN_FUNC = None
         return "cudnn"
     if backend == "flash":
         try:
             from flash_attn import flash_attn_func
         except ImportError as error:
             raise RuntimeError("flash-attn 注意力后端不可用，请先安装 flash-attn") from error
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError:
+            flash_attn_varlen_func = None
         _ATTENTION_BACKEND = "flash"
         _XFORMERS_MEMORY_EFFICIENT = None
         _FLASH_ATTN_FUNC = flash_attn_func
+        _FLASH_ATTN_VARLEN_FUNC = flash_attn_varlen_func
         return "flash"
     if backend == "xformers":
         try:
@@ -310,6 +319,8 @@ def configure_attention_backend(name: str) -> str:
             raise RuntimeError("xformers 注意力后端不可用，请先安装 xformers") from error
         _ATTENTION_BACKEND = "xformers"
         _XFORMERS_MEMORY_EFFICIENT = memory_efficient_attention
+        _FLASH_ATTN_FUNC = None
+        _FLASH_ATTN_VARLEN_FUNC = None
         return "xformers"
     raise ValueError(f"未知注意力后端: {name!r}（支持 sdpa / cudnn / flash / xformers）")
 
@@ -337,12 +348,68 @@ def _sdpa_attention(q, k, v, attn_mask: Optional[torch.Tensor] = None):
     return F.scaled_dot_product_attention(qh, kh, vh, attn_mask=attn_mask)
 
 
-def _attention(q, k, v, rope, heads, attn_mask: Optional[torch.Tensor] = None):
+def _build_varlen_spec(lengths: list[int], stride: int, device: torch.device) -> tuple[torch.Tensor, int, torch.Tensor]:
+    """为变长 self-attention 构造 cu_seqlens、最大长度与 packed token 索引。"""
+    normalized = [int(length) for length in lengths]
+    stride_value = int(stride)
+    if not normalized or any(length <= 0 for length in normalized):
+        raise ValueError("varlen lengths 必须是非空正整数序列")
+    max_seqlen = max(normalized)
+    if stride_value < max_seqlen:
+        raise ValueError(f"varlen stride 不能小于最大长度: stride={stride_value}, max_length={max_seqlen}")
+    cumulative = [0]
+    for length in normalized:
+        cumulative.append(cumulative[-1] + length)
+    cu_seqlens = torch.tensor(cumulative, dtype=torch.int32)
+    indices = torch.cat(
+        [torch.arange(index * stride_value, index * stride_value + length, dtype=torch.long) for index, length in enumerate(normalized)]
+    )
+    return cu_seqlens.to(device), max_seqlen, indices.to(device)
+
+
+def _flash_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    valid_indices: torch.Tensor,
+) -> torch.Tensor:
+    """注意力内 unpad 有效 token 跑 flash varlen，再用非原地 index_copy 填回全序列画布。"""
+    if _FLASH_ATTN_VARLEN_FUNC is None:
+        raise RuntimeError("flash_attn_varlen_func 不可用")
+    batch, seq_len, heads, head_dim = q.shape
+    flat_tokens = batch * seq_len
+    q_flat = q.to(v.dtype).reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
+    k_flat = k.to(v.dtype).reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
+    v_flat = v.reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
+    varlen_out = _FLASH_ATTN_VARLEN_FUNC(
+        q_flat, k_flat, v_flat, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, dropout_p=0.0, causal=False
+    )
+    if varlen_out.shape != v_flat.shape:
+        raise RuntimeError(f"flash_attn_varlen_func 输出形状异常: {tuple(varlen_out.shape)} != {tuple(v_flat.shape)}")
+    out = v.new_zeros((flat_tokens, heads, head_dim)).index_copy(0, valid_indices, varlen_out)
+    return out.view(batch, seq_len, heads * head_dim)
+
+
+def _attention(
+    q,
+    k,
+    v,
+    rope,
+    heads,
+    attn_mask: Optional[torch.Tensor] = None,
+    varlen_cu_seqlens: Optional[torch.Tensor] = None,
+    varlen_max_seqlen: Optional[int] = None,
+    varlen_indices: Optional[torch.Tensor] = None,
+):
     """多头注意力；无 mask 时走选定快路径，带 padding mask 时遵循 cudnn/sdpa。"""
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
     q = _rotate(q.reshape(shape), rope)
     k = _rotate(k.reshape(shape), rope)
     v = v.reshape(shape)
+    if attn_mask is None and varlen_cu_seqlens is not None and varlen_max_seqlen is not None and varlen_indices is not None:
+        return _flash_varlen_attention(q, k, v, varlen_cu_seqlens, varlen_max_seqlen, varlen_indices)
     if attn_mask is None and _XFORMERS_MEMORY_EFFICIENT is not None:
         # xformers 使用 [B, L, H, D]，正好是旋转后的布局，无需转置。
         return _XFORMERS_MEMORY_EFFICIENT(q.to(v.dtype), k.to(v.dtype), v).flatten(2)
@@ -366,7 +433,15 @@ class _TextBlock(nn.Module):
         self.ffn_gate, self.ffn_up = nn.Linear(dim, ffn_dim), nn.Linear(dim, ffn_dim)
         self.ffn_down = nn.Linear(ffn_dim, dim)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        varlen_cu_seqlens: Optional[torch.Tensor] = None,
+        varlen_max_seqlen: Optional[int] = None,
+        varlen_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         # fp32_residual：文本残差流不留在 fp16，避免逐层累加把文本分支推到 inf。
         if _FP16_FIX == "fp32_residual":
             x = x.float()
@@ -377,7 +452,22 @@ class _TextBlock(nn.Module):
         q, k, v = self.qkv(self.norm1(x).to(dtype)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
+        has_varlen = varlen_cu_seqlens is not None and varlen_max_seqlen is not None and varlen_indices is not None
+        if attn_mask is None and not has_varlen:
+            attn_out = _attention(q, k, v, rope, self.heads)
+        elif attn_mask is None:
+            attn_out = _attention(
+                q,
+                k,
+                v,
+                rope,
+                self.heads,
+                varlen_cu_seqlens=varlen_cu_seqlens,
+                varlen_max_seqlen=varlen_max_seqlen,
+                varlen_indices=varlen_indices,
+            )
+        else:
+            attn_out = _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
         x = x + self.proj(attn_out)
         y = self.norm2(x).to(dtype)
         return x + self.ffn_down(_situ(self.ffn_up(y), self.ffn_gate(y)))
@@ -391,10 +481,25 @@ class _TextProjection(nn.Module):
         self.proj = nn.Linear(text_dim, dim)
         self.blocks = nn.ModuleList([_TextBlock(dim, ffn_dim, heads) for _ in range(2)])
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        varlen_cu_seqlens: Optional[torch.Tensor] = None,
+        varlen_max_seqlen: Optional[int] = None,
+        varlen_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         x = self.proj(x.to(_weight_dtype(self.proj)))
         for block in self.blocks:
-            x = block(x, rope, attn_mask=attn_mask)
+            x = block(
+                x,
+                rope,
+                attn_mask=attn_mask,
+                varlen_cu_seqlens=varlen_cu_seqlens,
+                varlen_max_seqlen=varlen_max_seqlen,
+                varlen_indices=varlen_indices,
+            )
         return x
 
 
@@ -410,7 +515,16 @@ class _Block(nn.Module):
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, modulation: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modulation: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        varlen_cu_seqlens: Optional[torch.Tensor] = None,
+        varlen_max_seqlen: Optional[int] = None,
+        varlen_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         # fp32_residual：主 block 的残差流同样保持在 fp32；norm 输出再降到计算精度。
         if _FP16_FIX == "fp32_residual":
             x = x.float()
@@ -420,7 +534,22 @@ class _Block(nn.Module):
         q = self.q_norm(self.proj["q"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj["k"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         v = self.proj["v"](y)
-        attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
+        has_varlen = varlen_cu_seqlens is not None and varlen_max_seqlen is not None and varlen_indices is not None
+        if attn_mask is None and not has_varlen:
+            attn_out = _attention(q, k, v, rope, self.heads)
+        elif attn_mask is None:
+            attn_out = _attention(
+                q,
+                k,
+                v,
+                rope,
+                self.heads,
+                varlen_cu_seqlens=varlen_cu_seqlens,
+                varlen_max_seqlen=varlen_max_seqlen,
+                varlen_indices=varlen_indices,
+            )
+        else:
+            attn_out = _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
         x = _gated_residual_add(x, self.proj["o"](attn_out), gate_a)
         y = _adaln_rmsnorm(self.norm2, x, scale_f, shift_f, dtype)
         hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
@@ -578,10 +707,24 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         self.gradient_checkpointing = False
 
     def _forward_block(
-        self, layer: nn.Module, x: torch.Tensor, rope: torch.Tensor, modulation: torch.Tensor, frozen: bool, attn_mask: Optional[torch.Tensor] = None
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modulation: torch.Tensor,
+        frozen: bool,
+        attn_mask: Optional[torch.Tensor] = None,
+        varlen_cu_seqlens: Optional[torch.Tensor] = None,
+        varlen_max_seqlen: Optional[int] = None,
+        varlen_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """执行主 block；冻结且输入不需梯度时直接 no_grad，避免无意义的 checkpoint 包装。"""
-        args = (x, rope, modulation) if attn_mask is None else (x, rope, modulation, attn_mask)
+        if attn_mask is not None:
+            args = (x, rope, modulation, attn_mask)
+        elif varlen_cu_seqlens is not None and varlen_max_seqlen is not None and varlen_indices is not None:
+            args = (x, rope, modulation, None, varlen_cu_seqlens, varlen_max_seqlen, varlen_indices)
+        else:
+            args = (x, rope, modulation)
         if not (self.gradient_checkpointing and self.training):
             return layer(*args)
         if frozen and not x.requires_grad:
@@ -715,22 +858,46 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         context = torch.zeros(batch, max_n, encoder_hidden_states.shape[-1], device=encoder_hidden_states.device, dtype=encoder_hidden_states.dtype)
         for index, part in enumerate(valid_parts):
             context[index, : part.shape[0]] = part
+        video = hidden_states.flatten(2).transpose(1, 2)
+        video = self.video_embedder(video.to(self.video_embedder.weight.dtype).contiguous())
         has_padding = any(length != max_n for length in valid_lengths)
-        if has_padding:
+        use_flash_varlen = (
+            has_padding
+            and _ATTENTION_BACKEND == "flash"
+            and _FLASH_ATTN_VARLEN_FUNC is not None
+            and hidden_states.is_cuda
+            and video.dtype in (torch.float16, torch.bfloat16)
+        )
+        text_mask: Optional[torch.Tensor] = None
+        full_mask: Optional[torch.Tensor] = None
+        text_varlen: Optional[tuple[torch.Tensor, int, torch.Tensor]] = None
+        full_varlen: Optional[tuple[torch.Tensor, int, torch.Tensor]] = None
+        if has_padding and use_flash_varlen:
+            text_varlen = _build_varlen_spec(valid_lengths, max_n, hidden_states.device)
+            full_varlen = _build_varlen_spec([video_len + length for length in valid_lengths], video_len + max_n, hidden_states.device)
+        elif has_padding:
             text_bool = torch.zeros(batch, max_n, device=hidden_states.device, dtype=torch.bool)
             for index, length in enumerate(valid_lengths):
                 text_bool[index, :length] = True
-            text_mask: Optional[torch.Tensor] = text_bool[:, None, None, :]
+            text_mask = text_bool[:, None, None, :]
             full_bool = torch.ones(batch, video_len + max_n, device=hidden_states.device, dtype=torch.bool)
             full_bool[:, video_len:] = text_bool
-            full_mask: Optional[torch.Tensor] = full_bool[:, None, None, :]
-        else:
-            text_mask = None
-            full_mask = None
-        video = hidden_states.flatten(2).transpose(1, 2)
-        video = self.video_embedder(video.to(self.video_embedder.weight.dtype).contiguous())
+            full_mask = full_bool[:, None, None, :]
+        text_cu = text_varlen[0] if text_varlen is not None else None
+        text_max = text_varlen[1] if text_varlen is not None else None
+        text_indices = text_varlen[2] if text_varlen is not None else None
+        full_cu = full_varlen[0] if full_varlen is not None else None
+        full_max = full_varlen[1] if full_varlen is not None else None
+        full_indices = full_varlen[2] if full_varlen is not None else None
         rope = self.rope.forward_batch(height, width, valid_lengths, max_n, hidden_states.device).to(video.dtype)
-        text = self.text_embedder(context, rope[:, video_len:], attn_mask=text_mask)
+        text = self.text_embedder(
+            context,
+            rope[:, video_len:],
+            attn_mask=text_mask,
+            varlen_cu_seqlens=text_cu,
+            varlen_max_seqlen=text_max,
+            varlen_indices=text_indices,
+        )
         x = torch.cat((video, text), 1)
         if _FP16_FIX == "fp32_residual":
             x = x.float()
@@ -741,7 +908,17 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                 continue
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(layer_index)
-            x = self._forward_block(layer, x, rope, modulation, frozen_layers[layer_index], attn_mask=full_mask)
+            x = self._forward_block(
+                layer,
+                x,
+                rope,
+                modulation,
+                frozen_layers[layer_index],
+                attn_mask=full_mask,
+                varlen_cu_seqlens=full_cu,
+                varlen_max_seqlen=full_max,
+                varlen_indices=full_indices,
+            )
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks(self.layers, layer_index)
         x = _rms_norm_input(self.final_norm_video, x[:, :video_len].to(self.final_norm_video.weight.dtype))

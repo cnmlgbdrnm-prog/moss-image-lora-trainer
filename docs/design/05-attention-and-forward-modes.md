@@ -85,10 +85,11 @@ for layer in layers:
 - `_RoPE.forward_batch` 为每条样本保留其**原始有效文本长度**作为图像 `f` 坐标，padding 位置由 mask 屏蔽，因此与 sequential 数学等价（测试覆盖变长文本、梯度检查点与 `fp32_residual` 下的等价性，CPU fp32 夹具 max diff 约 `2.4e-7`）。
 - 所有样本长度相同时 `has_padding=False`，传入 `attn_mask=None`，直接走无 mask 快路径。
 - `full_mask` 形状 `[B,1,1,L]`；`_Block`/`_TextBlock` 的 QK^T 前向在 SDPA 中接收该 bool mask（True 表示允许注意力）。
+- `batched` + 变长 + `flash`（CUDA fp16/bf16 且 `_FLASH_ATTN_VARLEN_FUNC` 可用）时不构造 4D mask：text/full 分别构造 `cu_seqlens`（int32）、`max_seqlen` 与 `valid_indices`，注意力内部 `index_select` unpad 后调用 `flash_attn_varlen_func`，输出用非原地 `index_copy` 填回全序列画布，padding 位置梯度为 0；`_TextBlock`/`_TextProjection`/`_Block`/`_forward_block` 透传三个 varlen 参数，checkpoint 与激活卸载保持兼容。
 - 约束：
   - `block swap + sequential + batch>1` 在模型 forward 开头抛 `ValueError`。
   - `block swap` 激活时 `skip_layers` 被强制清空（队列一致性）。
-  - `flash`/`xformers` 不支持任意 padding mask，见下节。
+  - `xformers` 不支持任意 padding mask，见下节；`flash` 通过 varlen 支持变长样本。
 
 ## 4. 注意力后端
 
@@ -98,12 +99,12 @@ for layer in layers:
 |---|---|---|---|---|
 | `sdpa` | `F.scaled_dot_product_attention` | 全平台 | SDPA | SDPA（传 `attn_mask`） |
 | `cudnn` | `sdpa_kernel(SDPBackend.CUDNN_ATTENTION)` 内调用 SDPA | PyTorch 含 `CUDNN_ATTENTION`，仅 CUDA | cuDNN SDPA | cuDNN SDPA（支持 mask；L=2600 探测有限，初次调用有约 0.6s 预处理） |
-| `flash` | `flash_attn_func(q,k,v,causal=False)` | CUDA + 已安装 flash-attn + fp16/bf16 | flash-attn 快路径 | 回退 SDPA，首次 `RuntimeWarning` 告警一次 |
+| `flash` | 无 mask：`flash_attn_func`；变长：`flash_attn_varlen_func` | CUDA + 已安装 flash-attn（含 varlen）+ fp16/bf16 | flash-attn 快路径 | unpad 有效 token 走 varlen 再非原地填回，不回退 SDPA |
 | `xformers` | `xformers.ops.memory_efficient_attention` | CUDA + 已安装 xformers | xformers 快路径 | 回退 SDPA，首次告警一次 |
 
 实现细节：
 
-- `_attention` 在无 mask 时优先调用已加载的 xformers / flash 函数；否则进入 `_sdpa_attention`。
+- `_attention` 在无 mask 且提供 varlen 三元组时走 `_flash_varlen_attention`；无 mask 且无 varlen 时优先调用已加载的 xformers / flash 函数；否则进入 `_sdpa_attention`。未提供 varlen 时仍保持 5 参数 `_attention` 调用以兼容测试替身。
 - `_sdpa_attention` 根据模块级 `_ATTENTION_BACKEND`：
   - `cudnn` 时包在 `sdpa_kernel(SDPBackend.CUDNN_ATTENTION)` 中，**包括带 mask 的路径**（修复了早先 masked 分支直接走裸 SDPA、绕过所选内核的问题）；
   - 当前为 `flash`/`xformers` 且传入了 mask 时，调用 `_warn_masked_backend_fallback(backend)` 后走 SDPA；告警集合 `_MASK_FALLBACK_WARNED` 按后端只警告一次。
@@ -115,7 +116,7 @@ for layer in layers:
 
 - `verify_moss_sdpa` → `SDPBackend.EFFICIENT_ATTENTION`（mem-efficient）；CPU 直接返回 "cpu"（无 CUDA 内核探测）。
 - `verify_moss_cudnn` → `SDPBackend.CUDNN_ATTENTION`；缺该枚举或探测失败抛 `RuntimeError`。
-- `verify_moss_flash` → 惰性导入 `flash_attn_func`，仅 fp16/bf16 CUDA，逐长度探测。
+- `verify_moss_flash` → 惰性导入 `flash_attn_func` 与 `flash_attn_varlen_func`，仅 fp16/bf16 CUDA；逐长度探测普通前向，并用两条不等长样本（`[max(1, length//2), length]`）探测 varlen。缺失 varlen 或探测失败抛 `RuntimeError`，由入口走 `flash → cudnn → sdpa` 降级链。
 
 入口选择逻辑：
 
@@ -134,6 +135,7 @@ for layer in layers:
 
 - `configure_attention_backend` 显式请求不可用后端时抛 `RuntimeError`，不静默回退；回退由训练入口捕获并记录 `[WARN]` / `[INFO] 注意力后端: ...`。
 - 历史性能口径（1024² 25 步端到端）：cudnn 8.1 vs mem-efficient SDPA 11.1 s/it；flash 稳态约 8.0→7.8 s/it 但 reserved 多约 180 MiB，故默认仍为 cudnn。
+- varlen 实测（1024²/768² 跳过前 20 层普通 LoRA，flash，bs2×accum2，3 步冒烟）：1024² batched+flash varlen 13.1–13.2 s/it（旧 SDPA 回退 22.1–25.2），sequential+flash 11.3–11.4 s/it；768² batched+flash varlen 5.7–5.8 s/it，同批 sequential+flash 5.9 s/it。varlen 每层有 `index_select`/`index_copy` 拷贝开销，1024² batched 显存略增，仍略慢于 sequential。
 - 探测本身会短暂分配约 50–110 MiB 显存后释放；显存守卫在探测前已按模型预算评估（探测不改变估算）。
 
 ## 5. 检查点、激活卸载与 swap 的交互
@@ -151,6 +153,7 @@ for layer in layers:
 - 检查点/卸载：激活卸载默认关、save_on_cpu 等价与前向/梯度比对。
 - fp32_residual：主 block 与 text block 保持 fp32 残差、fp16 下文字注意力保持 fp16、反向有限。
 - 前向模式：合法/非法模式、变长文本 batched vs sequential 等价、checkpoint + fp32_residual 等价、sequential + swap + batch>1 拒绝。
+- flash varlen：索引布局（text/full stride 与 cu_seqlens）、padding 输出为 0 与 padding 梯度为 0、CUDA 下 batched varlen 与 sequential 数值等价且无回退告警、gradient checkpointing + fp32_residual 梯度等价。
 - 注意力：cuDNN mask 路径使用 cuDNN 内核且数值接近 SDPA、flash/xformers masked 回退并告警一次、未知后端拒绝、xformers/cudnn/flash 与 SDPA 数值对照、flash 缺失后端报错。
 
-另：`tests/python/test_moss_support.py` 覆盖 `verify_mem_efficient_sdpa` / `verify_cudnn_attention` / `verify_flash_attention` 的 CPU no-op、非法形状、CUDA 成功与后端缺失失败路径；`test_moss_train_network.py` 覆盖前向模式自动升级。
+另：`tests/python/test_moss_support.py` 覆盖 `verify_mem_efficient_sdpa` / `verify_cudnn_attention` / `verify_flash_attention` 的 CPU no-op、非法形状、CUDA 成功、varlen 缺失/失败报错与后端缺失失败路径；`test_moss_train_network.py` 覆盖前向模式自动升级。

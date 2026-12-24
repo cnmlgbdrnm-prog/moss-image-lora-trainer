@@ -5,7 +5,8 @@
 检查点在训练态与普通前向数值一致；冻结判定识别 LyCORIS 包装器中的可训练适配器；
 skip_layers 确实跳过主 block；非法输入
 报错而不是静默广播；可选 cuDNN / flash-attn / xformers 注意力后端的名称校验与数值接近 SDPA；
-batched 与 sequential 在变长文本、checkpoint 和 fp32_residual 下数值等价；block swap
+batched 与 sequential 在变长文本、checkpoint 和 fp32_residual 下数值等价；
+batched 变长 flash 通过 varlen 索引仅计算有效 token 且无回退告警；block swap
 配合 sequential 拒绝 batch>1；masked attention 遵循 cudnn/sdpa，flash/xformers 显式回退；
 fp16 训练下文本块的归一化输出不得被 BF16 checkpoint 权重提升为 fp32；
 AdaLN-RMSNorm 调制与 gated residual 融合在 eager/compiled 路径下保持原数值路径与回退契约。
@@ -920,6 +921,135 @@ class RoPECacheTest(unittest.TestCase):
         rope.to(torch.device("cpu"))
         self.assertIsNot(rope(4, 4, 3, torch.device("cpu")), first)
         torch.testing.assert_close(rope(4, 4, 3, torch.device("cpu")), fresh, rtol=0, atol=0)
+
+
+class FlashVarlenAttentionTest(unittest.TestCase):
+    """batched 变长 flash varlen：索引布局、padding 梯度、真卡等价与 checkpoint 兼容。"""
+
+    def tearDown(self):
+        from moss_mmdit import configure_attention_backend, configure_compiled_ops, configure_forward_mode, configure_fp16_fix
+
+        configure_forward_mode("sequential")
+        configure_attention_backend("sdpa")
+        configure_fp16_fix("none")
+        configure_compiled_ops(False)
+
+    def test_build_varlen_spec_builds_text_and_full_indices(self):
+        from moss_mmdit import _build_varlen_spec
+
+        device = torch.device("cpu")
+        cu, max_len, indices = _build_varlen_spec([3, 5], 5, device)
+        self.assertEqual(cu.dtype, torch.int32)
+        self.assertEqual(cu.tolist(), [0, 3, 8])
+        self.assertEqual(max_len, 5)
+        self.assertEqual(indices.dtype, torch.long)
+        self.assertEqual(indices.tolist(), [0, 1, 2, 5, 6, 7, 8, 9])
+
+        full_cu, full_max, full_indices = _build_varlen_spec([7, 9], 9, device)
+        self.assertEqual(full_cu.tolist(), [0, 7, 16])
+        self.assertEqual(full_max, 9)
+        self.assertEqual(full_indices.tolist(), list(range(7)) + list(range(9, 18)))
+        for bad in ([], [0, 2]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _build_varlen_spec(bad, 3, device)
+        with self.assertRaises(ValueError):
+            _build_varlen_spec([3, 3], 2, device)
+
+    def test_attention_varlen_pads_output_and_keeps_gradients_on_valid_tokens(self):
+        import moss_mmdit
+
+        torch.manual_seed(21)
+        batch, length, heads, head_dim = 2, 4, 2, 4
+        q = torch.randn(batch, length, heads * head_dim, requires_grad=True)
+        k = torch.randn_like(q, requires_grad=True)
+        v = torch.randn_like(q, requires_grad=True)
+        rope = torch.cat((torch.zeros(1, length, head_dim // 2), torch.ones(1, length, head_dim // 2)), dim=-1)
+        cu, max_len, indices = moss_mmdit._build_varlen_spec([2, 3], length, torch.device("cpu"))
+        seen = {}
+
+        def fake_varlen(q_flat, k_flat, v_flat, cu_q, cu_k, max_q, max_k, dropout_p=0.0, causal=False):
+            seen["shapes"] = (tuple(q_flat.shape), tuple(k_flat.shape), tuple(v_flat.shape))
+            seen["max"] = (max_q, max_k, dropout_p, causal)
+            self.assertEqual(cu_q.tolist(), [0, 2, 5])
+            self.assertEqual(cu_k.tolist(), [0, 2, 5])
+            return (q_flat + k_flat + v_flat) / 3.0
+
+        with patch.object(moss_mmdit, "_FLASH_ATTN_VARLEN_FUNC", fake_varlen):
+            out = moss_mmdit._attention(
+                q, k, v, rope, heads, varlen_cu_seqlens=cu, varlen_max_seqlen=max_len, varlen_indices=indices
+            )
+        self.assertEqual(seen["shapes"], ((5, 2, 4), (5, 2, 4), (5, 2, 4)))
+        self.assertEqual(seen["max"], (3, 3, 0.0, False))
+        expected = torch.zeros_like(q)
+        expected[0, :2] = (q.detach()[0, :2] + k.detach()[0, :2] + v.detach()[0, :2]) / 3.0
+        expected[1, :3] = (q.detach()[1, :3] + k.detach()[1, :3] + v.detach()[1, :3]) / 3.0
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(out[0, 2:]).item(), 0)
+        self.assertEqual(torch.count_nonzero(out[1, 3:]).item(), 0)
+        out.sum().backward()
+        self.assertEqual(torch.count_nonzero(q.grad[0, 2:]).item(), 0)
+        self.assertEqual(torch.count_nonzero(v.grad[0, 2:]).item(), 0)
+        self.assertEqual(torch.count_nonzero(q.grad[1, 3:]).item(), 0)
+        self.assertTrue(bool(torch.isfinite(k.grad).all()))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA 不可用")
+    def test_batched_flash_varlen_matches_sequential_on_cuda(self):
+        import moss_mmdit
+
+        try:
+            import flash_attn  # noqa: F401
+        except ImportError:
+            self.skipTest("flash-attn 未安装")
+        torch.manual_seed(22)
+        model = tiny_moss_model(num_layers=2).to(device="cuda", dtype=torch.bfloat16).eval()
+        hidden = torch.randn(3, 8, 4, 4, device="cuda", dtype=torch.bfloat16)
+        timestep = torch.tensor([0.2, 0.5, 0.8], device="cuda")
+        context = torch.randn(3, 5, 32, device="cuda", dtype=torch.bfloat16)
+        mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1], [1, 0, 0, 0, 0]], dtype=torch.bool, device="cuda")
+        moss_mmdit.configure_compiled_ops(False)
+        moss_mmdit.configure_attention_backend("flash")
+        moss_mmdit.configure_forward_mode("sequential")
+        with torch.no_grad():
+            expected = model(hidden, timestep, context, mask, return_dict=False)[0]
+        moss_mmdit.configure_forward_mode("batched")
+        moss_mmdit._MASK_FALLBACK_WARNED.clear()
+        with patch.object(moss_mmdit, "_FLASH_ATTN_VARLEN_FUNC", wraps=moss_mmdit._FLASH_ATTN_VARLEN_FUNC) as spy:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                actual = model(hidden, timestep, context, mask, return_dict=False)[0]
+        self.assertGreater(spy.call_count, 0)
+        self.assertFalse(any("回退 sdpa" in str(item.message) for item in caught))
+        torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA 不可用")
+    def test_batched_flash_varlen_checkpoint_fp32_residual_grad_matches_sequential(self):
+        import moss_mmdit
+
+        try:
+            import flash_attn  # noqa: F401
+        except ImportError:
+            self.skipTest("flash-attn 未安装")
+        torch.manual_seed(23)
+        model = tiny_moss_model(num_layers=2).to(device="cuda", dtype=torch.bfloat16).train()
+        model.enable_gradient_checkpointing()
+        hidden = torch.randn(3, 8, 4, 4, device="cuda", dtype=torch.bfloat16)
+        timestep = torch.tensor([0.2, 0.5, 0.8], device="cuda")
+        context = torch.randn(3, 5, 32, device="cuda", dtype=torch.bfloat16)
+        mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1], [1, 0, 0, 0, 0]], dtype=torch.bool, device="cuda")
+        moss_mmdit.configure_compiled_ops(False)
+        moss_mmdit.configure_fp16_fix("fp32_residual")
+        moss_mmdit.configure_attention_backend("flash")
+        moss_mmdit.configure_forward_mode("sequential")
+        seq_input = hidden.clone().requires_grad_(True)
+        seq_output = model(seq_input, timestep, context, mask, return_dict=False)[0]
+        seq_output.float().square().mean().backward()
+        moss_mmdit.configure_forward_mode("batched")
+        batch_input = hidden.clone().requires_grad_(True)
+        batch_output = model(batch_input, timestep, context, mask, return_dict=False)[0]
+        batch_output.float().square().mean().backward()
+        torch.testing.assert_close(batch_output, seq_output, rtol=3e-2, atol=3e-2)
+        self.assertTrue(bool(torch.isfinite(batch_input.grad).all()))
+        torch.testing.assert_close(batch_input.grad, seq_input.grad, rtol=5e-2, atol=5e-2)
 
 
 if __name__ == "__main__":

@@ -15,9 +15,10 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
@@ -357,6 +358,33 @@ class FlashGuardTest(unittest.TestCase):
             self.skipTest("CUDA 不可用")
         with patch.dict(sys.modules, {"flash_attn": None}):
             with self.assertRaises(RuntimeError):
+                verify_flash_attention(24, 128, [16], torch.device("cuda"), torch.bfloat16)
+
+    def test_cuda_probe_requires_varlen_function(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA 不可用")
+        try:
+            import flash_attn
+        except ImportError:
+            self.skipTest("flash-attn 未安装")
+        fake_module = types.ModuleType("flash_attn")
+        fake_module.flash_attn_func = flash_attn.flash_attn_func
+        with patch.dict(sys.modules, {"flash_attn": fake_module}):
+            with self.assertRaisesRegex(RuntimeError, "flash_attn_varlen_func"):
+                verify_flash_attention(24, 128, [16], torch.device("cuda"), torch.bfloat16)
+
+    def test_cuda_probe_rejects_varlen_failure(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA 不可用")
+        try:
+            import flash_attn
+        except ImportError:
+            self.skipTest("flash-attn 未安装")
+        fake_module = types.ModuleType("flash_attn")
+        fake_module.flash_attn_func = flash_attn.flash_attn_func
+        fake_module.flash_attn_varlen_func = MagicMock(side_effect=RuntimeError("varlen boom"))
+        with patch.dict(sys.modules, {"flash_attn": fake_module}):
+            with self.assertRaisesRegex(RuntimeError, "varlen"):
                 verify_flash_attention(24, 128, [16], torch.device("cuda"), torch.bfloat16)
 
 
