@@ -975,9 +975,7 @@ class FlashVarlenAttentionTest(unittest.TestCase):
             return (q_flat + k_flat + v_flat) / 3.0
 
         with patch.object(moss_mmdit, "_FLASH_ATTN_VARLEN_FUNC", fake_varlen):
-            out = moss_mmdit._attention(
-                q, k, v, rope, heads, varlen_cu_seqlens=cu, varlen_max_seqlen=max_len, varlen_indices=indices
-            )
+            out = moss_mmdit._attention(q, k, v, rope, heads, varlen_cu_seqlens=cu, varlen_max_seqlen=max_len, varlen_indices=indices)
         self.assertEqual(seen["shapes"], ((5, 2, 4), (5, 2, 4), (5, 2, 4)))
         self.assertEqual(seen["max"], (3, 3, 0.0, False))
         expected = torch.zeros_like(q)

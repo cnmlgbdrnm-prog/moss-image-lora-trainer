@@ -526,17 +526,7 @@ def verify_flash_attention(heads: int, head_dim: int, token_lengths: Sequence[in
         cu_seqlens = torch.tensor([0, first_length, packed_length], dtype=torch.int32, device=device)
         packed = torch.randn(packed_length, int(heads), int(head_dim), device=device, dtype=dtype)
         try:
-            varlen_output = flash_attn_varlen_func(
-                packed,
-                packed,
-                packed,
-                cu_seqlens,
-                cu_seqlens,
-                length,
-                length,
-                dropout_p=0.0,
-                causal=False,
-            )
+            varlen_output = flash_attn_varlen_func(packed, packed, packed, cu_seqlens, cu_seqlens, length, length, dropout_p=0.0, causal=False)
             if varlen_output.shape != packed.shape or not bool(torch.isfinite(varlen_output).all()):
                 raise RuntimeError(f"flash-attn varlen 探针输出异常: length={length}, shape={tuple(varlen_output.shape)}")
         except (RuntimeError, ValueError, AssertionError) as error:

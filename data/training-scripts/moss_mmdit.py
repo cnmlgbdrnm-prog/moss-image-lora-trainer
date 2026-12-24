@@ -361,19 +361,12 @@ def _build_varlen_spec(lengths: list[int], stride: int, device: torch.device) ->
     for length in normalized:
         cumulative.append(cumulative[-1] + length)
     cu_seqlens = torch.tensor(cumulative, dtype=torch.int32)
-    indices = torch.cat(
-        [torch.arange(index * stride_value, index * stride_value + length, dtype=torch.long) for index, length in enumerate(normalized)]
-    )
+    indices = torch.cat([torch.arange(index * stride_value, index * stride_value + length, dtype=torch.long) for index, length in enumerate(normalized)])
     return cu_seqlens.to(device), max_seqlen, indices.to(device)
 
 
 def _flash_varlen_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    max_seqlen: int,
-    valid_indices: torch.Tensor,
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, valid_indices: torch.Tensor
 ) -> torch.Tensor:
     """注意力内 unpad 有效 token 跑 flash varlen，再用非原地 index_copy 填回全序列画布。"""
     if _FLASH_ATTN_VARLEN_FUNC is None:
@@ -383,9 +376,7 @@ def _flash_varlen_attention(
     q_flat = q.to(v.dtype).reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
     k_flat = k.to(v.dtype).reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
     v_flat = v.reshape(flat_tokens, heads, head_dim).index_select(0, valid_indices)
-    varlen_out = _FLASH_ATTN_VARLEN_FUNC(
-        q_flat, k_flat, v_flat, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, dropout_p=0.0, causal=False
-    )
+    varlen_out = _FLASH_ATTN_VARLEN_FUNC(q_flat, k_flat, v_flat, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, dropout_p=0.0, causal=False)
     if varlen_out.shape != v_flat.shape:
         raise RuntimeError(f"flash_attn_varlen_func 输出形状异常: {tuple(varlen_out.shape)} != {tuple(v_flat.shape)}")
     out = v.new_zeros((flat_tokens, heads, head_dim)).index_copy(0, valid_indices, varlen_out)
@@ -457,14 +448,7 @@ class _TextBlock(nn.Module):
             attn_out = _attention(q, k, v, rope, self.heads)
         elif attn_mask is None:
             attn_out = _attention(
-                q,
-                k,
-                v,
-                rope,
-                self.heads,
-                varlen_cu_seqlens=varlen_cu_seqlens,
-                varlen_max_seqlen=varlen_max_seqlen,
-                varlen_indices=varlen_indices,
+                q, k, v, rope, self.heads, varlen_cu_seqlens=varlen_cu_seqlens, varlen_max_seqlen=varlen_max_seqlen, varlen_indices=varlen_indices
             )
         else:
             attn_out = _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
@@ -492,14 +476,7 @@ class _TextProjection(nn.Module):
     ) -> torch.Tensor:
         x = self.proj(x.to(_weight_dtype(self.proj)))
         for block in self.blocks:
-            x = block(
-                x,
-                rope,
-                attn_mask=attn_mask,
-                varlen_cu_seqlens=varlen_cu_seqlens,
-                varlen_max_seqlen=varlen_max_seqlen,
-                varlen_indices=varlen_indices,
-            )
+            x = block(x, rope, attn_mask=attn_mask, varlen_cu_seqlens=varlen_cu_seqlens, varlen_max_seqlen=varlen_max_seqlen, varlen_indices=varlen_indices)
         return x
 
 
@@ -539,14 +516,7 @@ class _Block(nn.Module):
             attn_out = _attention(q, k, v, rope, self.heads)
         elif attn_mask is None:
             attn_out = _attention(
-                q,
-                k,
-                v,
-                rope,
-                self.heads,
-                varlen_cu_seqlens=varlen_cu_seqlens,
-                varlen_max_seqlen=varlen_max_seqlen,
-                varlen_indices=varlen_indices,
+                q, k, v, rope, self.heads, varlen_cu_seqlens=varlen_cu_seqlens, varlen_max_seqlen=varlen_max_seqlen, varlen_indices=varlen_indices
             )
         else:
             attn_out = _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
@@ -891,12 +861,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         full_indices = full_varlen[2] if full_varlen is not None else None
         rope = self.rope.forward_batch(height, width, valid_lengths, max_n, hidden_states.device).to(video.dtype)
         text = self.text_embedder(
-            context,
-            rope[:, video_len:],
-            attn_mask=text_mask,
-            varlen_cu_seqlens=text_cu,
-            varlen_max_seqlen=text_max,
-            varlen_indices=text_indices,
+            context, rope[:, video_len:], attn_mask=text_mask, varlen_cu_seqlens=text_cu, varlen_max_seqlen=text_max, varlen_indices=text_indices
         )
         x = torch.cat((video, text), 1)
         if _FP16_FIX == "fp32_residual":
