@@ -3,6 +3,7 @@
 
 职责：create_optimizer 按 [optimizer] 段构造优化器（含 bitsandbytes/Lion/Adafactor/
       Muon/AdamW4bit 等回退链，自适应算法失败时停止，避免继承其大倍率 LR）；
+      Muon 在 CUDA 上优先使用 lib.batched_muon.BatchedMuon 批量 Newton-Schulz；
       build_muon_param_groups 把参数按矩阵/非矩阵拆分并写入 use_muon，
       pytorch_optimizer 的 Muon 要求每个参数组显式声明该键；create_scheduler 按 [lr_scheduler] 段构造 LR 调度器，支持
       constant/linear/polynomial/cosine 系列/one_cycle/inverse_sqrt/WSD/
@@ -320,7 +321,11 @@ def create_optimizer(params, config: dict):
         matrix_groups = sum(1 for group in groups if group["use_muon"])
         print(f"[INFO] Muon 参数组: 矩阵 {matrix_groups}, AdamW 兜底 {len(groups) - matrix_groups}, lr={lr}, weight_decay={weight_decay}")
         try:
-            return Muon(groups, lr=lr, weight_decay=weight_decay)
+            from lib.batched_muon import BatchedMuon
+        except ImportError:
+            BatchedMuon = Muon
+        try:
+            return BatchedMuon(groups, lr=lr, weight_decay=weight_decay)
         except Exception as e:
             raise RuntimeError(f"Muon 构造失败: {e}") from e
 

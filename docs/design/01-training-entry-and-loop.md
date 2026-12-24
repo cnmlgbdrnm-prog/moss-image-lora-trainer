@@ -72,13 +72,13 @@ TOML 顶层按段读取：`[model]`、`[dataset]`、`[training]`、`[network]`�
 | `max_train_steps` / `max_train_epochs` | `0` / `0` | 两者都非正时 `resolve_max_epochs` 给默认 10 epoch；只给 steps 时按批数展开 |
 | `mixed_precision` | `bf16` | `bf16`/`fp16`/`fp32`/`no`；`fp8` 打印告警后归一为 `bf16` |
 | `gradient_checkpointing` | `true` | 主 block checkpoint |
-| `moss_activation_offload` | 随 checkpoint 开启 | `save_on_cpu(pin_memory=True)`；未开 checkpoint 时告警并忽略 |
+| `moss_activation_offload` | 随 checkpoint 开启 | 激活卸载管理器异步 pinned CPU 往返，大张量单槽 lookahead 预取、小张量留 GPU；未开 checkpoint 时告警并忽略 |
 | `moss_attention_backend` | `cudnn` | `sdpa`/`cudnn`/`flash`/`xformers`，见 05 |
 | `moss_forward_mode` | `sequential` | `sequential`/`batched`；swap+batch>1 自动升级 batched，见 05 |
 | `loss_type` / `huber_*` | `l2` | 与共享 `conditional_loss` 语义一致 |
 | `weighting_scheme` | `uniform` | 传入 `compute_loss_weighting`（sigma 为 `[0,1]` 尺度） |
 | `max_grad_norm` | `1.0` | `>0` 时每次同步更新裁剪 |
-| `moss_empty_cache_interval` | NF4 `1`，BF16 `50` | 每 N 个优化步 `torch.cuda.empty_cache()`；`gc.collect()` 固定每 50 步 |
+| `moss_empty_cache_interval` | `50` | 每 N 个优化步 `torch.cuda.empty_cache()`（非法值回退 50，下限 1）；`gc.collect()` 固定每 50 步 |
 | `save_every_n_steps` / `save_every_n_epochs` | `0` / `0` | 触发权重 + 状态 sidecar 保存 |
 | `save_last_n_steps` / `save_last_n_epochs` | `0` / `0` | 按名称前缀清理旧 checkpoint |
 | `save_precision` | `bf16` | 导出权重精度；`.alpha` 恒为 fp32 |
@@ -101,7 +101,7 @@ TOML 顶层按段读取：`[model]`、`[dataset]`、`[training]`、`[network]`�
 
 ### `[optimizer]` / `[lr_scheduler]`
 
-`create_optimizer` 支持 `adamw`、`adamw8bit`、`pagedadamw8bit`、`lion`、`lion8bit`、`pagedlion8bit`、`adafactor`、`adamw4bit`、`muon`、`came`、`prodigy`、`dadapt*` 等，失败时有回退或直接报错策略（见 04）。`create_scheduler` 支持 constant/linear/polynomial/cosine 系列/one_cycle/inverse_sqrt/WSD/piecewise_constant/plateau。
+`create_optimizer` 支持 `adamw`、`adamw8bit`、`pagedadamw8bit`、`lion`、`lion8bit`、`pagedlion8bit`、`adafactor`、`adamw4bit`、`muon`（CUDA 上优先 `BatchedMuon`）、`came`、`prodigy`、`dadapt*` 等，失败时有回退或直接报错策略（见 04）。`create_scheduler` 支持 constant/linear/polynomial/cosine 系列/one_cycle/inverse_sqrt/WSD/piecewise_constant/plateau。
 
 ## 3. 预检（`moss_preflight_diagnostics`）
 
@@ -126,7 +126,7 @@ TOML 顶层按段读取：`[model]`、`[dataset]`、`[training]`、`[network]`�
 3. **VAE 预缓存后回 CPU**；采样时临时上卡，结束回 CPU。
 4. **分层规格（包括 LyCORIS + rank/alpha 覆盖的拒绝）在加载 DiT 之前解析**，避免配置错误时先付出 5B 模型加载代价。
 5. **DiT 加载后立即冻结**（`requires_grad_(False)`），再扫描目标并注入网络；LoRA 主权重随后转为 fp32（混合精度下）。
-6. `configure_fp16_fix`、`configure_forward_mode`、`configure_attention_backend` 在模型加载与 LoRA 注入之后、优化器之前设置全局数值路径。
+6. `configure_fp16_fix`、`configure_forward_mode`、`configure_attention_backend`、`configure_compiled_ops` 在模型加载与 LoRA 注入之后、优化器之前设置全局数值路径；CUDA bf16/fp16 下 LoRA 分支默认启用 autocast + 关闭 PEFT 冗余输入 dtype cast，局部算子融合失败时逐项回退 eager。
 7. 注意力后端启动期用真实训练形状探测；flash 不可用回退 cudnn，再不可用回退 sdpa；cudnn 不可用回退 sdpa（05）。
 8. block swap 开启时：先 `enable_block_swap` → `move_to_device_except_swap_blocks` → `prepare_block_swap_before_forward`；`accelerator.prepare(dit, device_placement=[False])` 与 `accelerator.prepare(network, ..., device_placement=_network_device_placement(blocks_to_swap))` 防止把 swap 权重搬回 GPU；最后 `_assert_swap_blocks_on_cpu` 断言最后一个 block 的非 LoRA 权重仍在 CPU。
 9. `activate_training_mode(network)` 把网络设为 train（加载器默认 eval，而梯度检查点只在 `self.training` 生效）。

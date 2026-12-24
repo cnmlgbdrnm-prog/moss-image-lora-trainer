@@ -2,8 +2,11 @@
 
 职责：逐字保留 OpenMOSS `MOSSImageTransformer` 的数值路径（RMSNorm、SwiGLU
 变体 `_situ`、RoPE 频率、调制、SDPA 注意力、逐样本变长文本），并在其上增加
-训练所需的梯度检查点、可选 cuDNN / flash-attn / xformers 注意力后端、
-block swap 开关与可选在线残差正交旋转（`configure_residual_rotation`）。
+训练所需的梯度检查点（冻结且输入不要求梯度的 block 跳过 checkpoint，直接
+no_grad 前向；冻结判定同时识别 LyCORIS 包装器中的可训练适配器）、可选 cuDNN / flash-attn / xformers 注意力后端、
+block swap 开关、可选在线残差正交旋转（`configure_residual_rotation`）与
+可选的 `torch.compile` 局部算子融合（`configure_compiled_ops`，包 `_situ`、
+RoPE `_rotate`、RMSNorm、AdaLN-RMSNorm 调制与 gated residual add，失败时逐项回退 eager）。
 上游没有独立的 modeling 文件，模型类定义在 `pipeline_moss_image.py` 内，
 官方明确允许复制后正常导入。
 输入输出：`hidden_states` 为 DiT latent（B, 128, h, w），`timestep` 为
@@ -14,7 +17,8 @@ block swap 开关与可选在线残差正交旋转（`configure_residual_rotatio
 与配置注册服务，不依赖 diffusers 的 DiT 实现）；block swap 惰性导入
 `lib.krea2_offloader`（复用既有 Params4bit 搬运合同）。
 副作用：启用 block swap 时创建后台搬运线程池；梯度检查点仅在 `training=True`
-且显式开启时生效；显式开启激活卸载后，checkpoint 输入会经 pinned CPU 往返；
+且显式开启时生效；显式开启激活卸载后，checkpoint 输入会经 pinned CPU 异步往返
+（大张量按单槽 lookahead 预取，小张量留在 GPU）；
 显式切换到 cuDNN / flash-attn / xformers 后注意力数值与官方 SDPA 路径存在硬件相关差异；
 batched 变长样本的 padding mask 在 cudnn/sdpa 下由 SDPA 处理，flash/xformers 不支持时
 回退 SDPA 并告警一次；block swap 与 sequential 前向仅兼容 batch=1。
@@ -26,6 +30,7 @@ norm 输出再降到计算精度；它不缩放权重或激活，LoRA 导出与�
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from typing import Optional
 
 import torch
@@ -36,7 +41,87 @@ from diffusers.models.modeling_utils import ModelMixin
 from torch import nn
 from torch.nn import functional as F
 
+from lib.moss_activation_offload import ActivationOffloadManager, activation_offload_context
 from lib.moss_residual_rotation import apply_residual_rotation, normalize_residual_rotation_mode
+
+
+_COMPILED_OPS_ENABLED = False
+_COMPILED_OPS: dict[str, Callable[..., torch.Tensor]] = {}
+_COMPILED_OPS_FAILED: set[str] = set()
+
+
+def configure_compiled_ops(enabled: bool) -> bool:
+    """开关 MOSS 局部算子融合；仅在调用方确认 CUDA 训练环境时开启。"""
+    global _COMPILED_OPS_ENABLED
+    _COMPILED_OPS_ENABLED = bool(enabled)
+    return _COMPILED_OPS_ENABLED
+
+
+def _rms_norm_eager(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """fp32 归约后回到输入 dtype 的 RMSNorm 内核。"""
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)
+    return y.to(x.dtype) * weight
+
+
+def _adaln_rmsnorm_eager(x: torch.Tensor, weight: torch.Tensor, gain: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """融合 RMSNorm、AdaLN 仿射调制与输出 cast；gain 由调用方先按输入 dtype 舍入。"""
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)
+    y = y.to(x.dtype) * weight
+    y = y * gain[:, None] + shift[:, None]
+    return y.to(out_dtype)
+
+
+def _gated_residual_add_eager(x: torch.Tensor, delta: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """融合 gated residual 乘加，保持 delta * gate 后与 residual 相加的顺序。"""
+    return x + delta * gate[:, None]
+
+
+def _situ_eager(hidden: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """MOSS 的 SwiGLU 变体（官方实现，数值路径固定）。"""
+    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+
+
+def _rotate_eager(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+    """按 RoPE 相位旋转 q/k；分半计算后一次拼接，避免展开两份 sin/cos。"""
+    sin, cos = rope.chunk(2, -1)
+    sin = sin.unsqueeze(-2)
+    cos = cos.unsqueeze(-2)
+    a, b = x.chunk(2, -1)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
+
+
+def _run_compiled(key: str, fn: Callable[..., torch.Tensor], *args: torch.Tensor, compile_options: Optional[dict[str, bool]] = None) -> torch.Tensor:
+    """按名缓存 torch.compile 结果；创建或执行失败时逐项回退 eager 并告警一次。"""
+    if not _COMPILED_OPS_ENABLED or key in _COMPILED_OPS_FAILED:
+        return fn(*args)
+    compiled = _COMPILED_OPS.get(key)
+    if compiled is None:
+        try:
+            if compile_options is None:
+                compiled = torch.compile(fn, dynamic=True)
+            else:
+                compiled = torch.compile(fn, dynamic=True, options=compile_options)
+        except Exception as error:
+            _COMPILED_OPS_FAILED.add(key)
+            print(f"[WARN] MOSS {key} torch.compile 不可用，回退 eager: {error}", flush=True)
+            return fn(*args)
+        _COMPILED_OPS[key] = compiled
+    try:
+        return compiled(*args)
+    except Exception as error:
+        if type(error).__name__ == "_StopRecomputationError":
+            # torch.utils.checkpoint 提前结束重算的控制流异常，必须交还 unpack_hook。
+            raise
+        _COMPILED_OPS_FAILED.add(key)
+        _COMPILED_OPS.pop(key, None)
+        print(f"[WARN] MOSS {key} torch.compile 执行失败，回退 eager: {error}", flush=True)
+        return fn(*args)
+
+
+def _situ(hidden: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return _run_compiled("situ", _situ_eager, hidden, gate)
 
 
 class _RMSNorm(nn.Module):
@@ -47,13 +132,26 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
-        return y.to(x.dtype) * self.weight
+        return _run_compiled("rmsnorm", _rms_norm_eager, x, self.weight)
 
 
-def _situ(hidden: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """MOSS 的 SwiGLU 变体（官方实现，数值路径固定）。"""
-    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+def _layer_is_frozen(layer: nn.Module) -> bool:
+    """层内没有可训练参数时返回 True，用于跳过无意义的 checkpoint 包装。
+
+    LyCORIS 把 LoRA 模块挂在 LycorisNetwork 下并只替换原模块 forward，这些适配器
+    不在 layer.parameters() 树中；需同时检查 `_lycoris_wrappers`，否则 LoKr/LoHa
+    等 NF4 训练会被误判为冻结层而全程 no_grad。
+    """
+    if any(parameter.requires_grad for parameter in layer.parameters()):
+        return False
+    for module in layer.modules():
+        wrappers = getattr(module, "_lycoris_wrappers", None)
+        if not isinstance(wrappers, (list, tuple)):
+            continue
+        for wrapper in wrappers:
+            if any(parameter.requires_grad for parameter in wrapper.parameters()):
+                return False
+    return True
 
 
 def _weight_dtype(module: nn.Module) -> torch.dtype:
@@ -78,12 +176,7 @@ def _validate_skip_layers(layers, depth: int, name: str = "skip_layers") -> froz
 
 
 def _rotate(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
-    """按 RoPE 相位旋转 q/k。"""
-    sin, cos = rope.chunk(2, -1)
-    sin = torch.cat((sin, sin), -1).unsqueeze(-2)
-    cos = torch.cat((cos, cos), -1).unsqueeze(-2)
-    a, b = x.chunk(2, -1)
-    return x * cos + torch.cat((-b, a), -1) * sin
+    return _run_compiled("rotate", _rotate_eager, x, rope)
 
 
 _ATTENTION_BACKEND = "sdpa"
@@ -155,6 +248,26 @@ def _add_rotated_delta(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
         return x + delta
     rotated_delta = apply_residual_rotation(delta.float(), inverse=False)
     return x + rotated_delta.to(x.dtype)
+
+
+def _adaln_rmsnorm(norm: _RMSNorm, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """融合 AdaLN 的 RMSNorm、调制与输出 cast；hadamard 旋转模式沿用原路径。"""
+    if _RESIDUAL_ROTATION != "none":
+        y = _rms_norm_input(norm, x) * (1 + scale[:, None]) + shift[:, None]
+        return y.to(out_dtype)
+    gain = 1 + scale
+
+    def eager(tensor: torch.Tensor, weight: torch.Tensor, gain_tensor: torch.Tensor, shift_tensor: torch.Tensor) -> torch.Tensor:
+        return _adaln_rmsnorm_eager(tensor, weight, gain_tensor, shift_tensor, out_dtype)
+
+    return _run_compiled(f"adaln_rmsnorm:{out_dtype}", eager, x, norm.weight, gain, shift)
+
+
+def _gated_residual_add(x: torch.Tensor, delta: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """融合 gated residual 乘加；hadamard 旋转模式沿用原路径。"""
+    if _RESIDUAL_ROTATION != "none":
+        return _add_rotated_delta(x, delta * gate[:, None])
+    return _run_compiled("gated_residual_add", _gated_residual_add_eager, x, delta, gate, compile_options={"emulate_precision_casts": True})
 
 
 def configure_attention_backend(name: str) -> str:
@@ -302,17 +415,16 @@ class _Block(nn.Module):
         if _FP16_FIX == "fp32_residual":
             x = x.float()
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = _rms_norm_input(self.norm1, x) * (1 + scale_a[:, None]) + shift_a[:, None]
         dtype = _weight_dtype(self.proj["q"])
-        y = y.to(dtype)
+        y = _adaln_rmsnorm(self.norm1, x, scale_a, shift_a, dtype)
         q = self.q_norm(self.proj["q"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj["k"](y).unflatten(-1, (self.heads, -1))).flatten(2)
         v = self.proj["v"](y)
         attn_out = _attention(q, k, v, rope, self.heads) if attn_mask is None else _attention(q, k, v, rope, self.heads, attn_mask=attn_mask)
-        x = _add_rotated_delta(x, self.proj["o"](attn_out) * gate_a[:, None])
-        y = _rms_norm_input(self.norm2, x) * (1 + scale_f[:, None]) + shift_f[:, None]
-        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
-        return _add_rotated_delta(x, self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None])
+        x = _gated_residual_add(x, self.proj["o"](attn_out), gate_a)
+        y = _adaln_rmsnorm(self.norm2, x, scale_f, shift_f, dtype)
+        hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
+        return _gated_residual_add(x, self.proj["ffn_down"](_situ(hidden, gate)), gate_f)
 
 
 class _RoPE(nn.Module):
@@ -322,6 +434,7 @@ class _RoPE(nn.Module):
         super().__init__()
         self.num_bands = head_dim // 8
         self.base = base
+        self._rope_cache: dict[tuple, torch.Tensor] = {}
         self.register_buffer("bands", self._default_bands(torch.device("cpu")))
 
     def _default_bands(self, device) -> torch.Tensor:
@@ -333,17 +446,31 @@ class _RoPE(nn.Module):
         super()._apply(fn, recurse=recurse)
         # .float() 无法还原已经被 bf16 舍入过的频率，因此每次设备/精度迁移后重建。
         self.bands = self._default_bands(self.bands.device)
+        self._rope_cache.clear()
         return self
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
         # 频率是派生常量，保留键只为检查点兼容。
         self.bands = self._default_bands(self.bands.device)
+        self._rope_cache.clear()
+
+    def _remember(self, key: tuple, value: torch.Tensor) -> torch.Tensor:
+        cache = self._rope_cache
+        cache[key] = value
+        if len(cache) > 16:
+            cache.pop(next(iter(cache)))
+        return value
 
     def forward(self, height: int, width: int, text_length: int, device) -> torch.Tensor:
         # Diffusers/Accelerate 可能直接安装张量，绕过 load hook。
         if self.bands.dtype != torch.float32:
             self.bands = self._default_bands(device)
+            self._rope_cache.clear()
+        key = ("single", int(height), int(width), int(text_length), device)
+        cached = self._rope_cache.get(key)
+        if cached is not None:
+            return cached
         # 坐标顺序 (r, f, h, w)；序列顺序为 image 在前、text 在后。
         h, w = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij")
         image = torch.stack((torch.zeros_like(h), torch.full_like(h, text_length), h, w), -1).flatten(0, 1).float()
@@ -352,7 +479,7 @@ class _RoPE(nn.Module):
         text = torch.zeros(text_length, 4, device=device, dtype=torch.float32)
         text[:, 1] = torch.arange(text_length, device=device)
         phase = torch.cat((image, text), 0).unsqueeze(-1) * self.bands
-        return torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0)
+        return self._remember(key, torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0))
 
     def forward_batch(self, height: int, width: int, valid_lengths: list[int], max_text_length: int, device) -> torch.Tensor:
         """为变长文本批生成 [B, H*W + max_text_length, D] RoPE。
@@ -362,6 +489,11 @@ class _RoPE(nn.Module):
         """
         if self.bands.dtype != torch.float32:
             self.bands = self._default_bands(device)
+            self._rope_cache.clear()
+        key = ("batch", int(height), int(width), tuple(int(length) for length in valid_lengths), int(max_text_length), device)
+        cached = self._rope_cache.get(key)
+        if cached is not None:
+            return cached
         batch = len(valid_lengths)
         h, w = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij")
         h_flat = h.flatten().float() - (height - 1) / 2
@@ -373,7 +505,7 @@ class _RoPE(nn.Module):
         text = torch.zeros(batch, max_text_length, 4, device=device, dtype=torch.float32)
         text[:, :, 1] = torch.arange(max_text_length, device=device, dtype=torch.float32)[None, :]
         phase = torch.cat((image, text), dim=1).unsqueeze(-1) * self.bands
-        return torch.cat((phase.sin(), phase.cos()), dim=-2).flatten(-2)
+        return self._remember(key, torch.cat((phase.sin(), phase.cos()), dim=-2).flatten(-2))
 
 
 class MOSSImageTransformer(ModelMixin, ConfigMixin):
@@ -381,7 +513,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
 
     与官方 `pipeline_moss_image.py` 的差别只有四处：`self.gradient_checkpointing`
     与 `self.offloader` 字段、forward 主循环中的检查点/swap 调用、启用方法，
-    以及 checkpoint 输入的 CPU 卸载（`save_on_cpu`）。
+    以及 checkpoint 输入的 CPU 卸载（`activation_offload_context` 异步双槽预取）。
     权重键名、前向数值路径和 attention 掩蔽语义保持不变。
     """
 
@@ -414,6 +546,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         self.gradient_checkpointing = False
         self.activation_offload = False
         self.activation_offload_pin_memory = True
+        self._activation_offload_manager: Optional[ActivationOffloadManager] = None
         self.blocks_to_swap = 0
         self.offloader = None
 
@@ -436,9 +569,28 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         """把 checkpoint 保存的张量卸载到 CPU；未开检查点时该开关无效。"""
         self.activation_offload = bool(enabled)
         self.activation_offload_pin_memory = bool(pin_memory)
+        if self.activation_offload and self.activation_offload_pin_memory:
+            self._activation_offload_manager = ActivationOffloadManager()
+        else:
+            self._activation_offload_manager = None
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
+
+    def _forward_block(
+        self, layer: nn.Module, x: torch.Tensor, rope: torch.Tensor, modulation: torch.Tensor, frozen: bool, attn_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """执行主 block；冻结且输入不需梯度时直接 no_grad，避免无意义的 checkpoint 包装。"""
+        args = (x, rope, modulation) if attn_mask is None else (x, rope, modulation, attn_mask)
+        if not (self.gradient_checkpointing and self.training):
+            return layer(*args)
+        if frozen and not x.requires_grad:
+            with torch.no_grad():
+                return layer(*args)
+        if self.activation_offload:
+            with activation_offload_context(self._activation_offload_manager, pin_memory=self.activation_offload_pin_memory):
+                return torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False)
+        return torch.utils.checkpoint.checkpoint(layer, *args, use_reentrant=False)
 
     def enable_block_swap(self, blocks_to_swap: int, device: torch.device):
         """创建 ModelOffloader 流式交换主 block 权重；上限为 num_layers-2。"""
@@ -493,6 +645,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
     ):
         """官方前向路径 + 检查点/block swap；逐样本处理变长文本。"""
         skip_layers = _validate_skip_layers(skip_layers, len(self.layers))
+        frozen_layers = tuple(_layer_is_frozen(layer) for layer in self.layers)
         if self.blocks_to_swap:
             # offloader 的 wait/submit 必须逐块推进；跳过整层会让队列错位，
             # 下一次 forward 把未换入的 block 当成就绪。swap 激活时禁用跳层。
@@ -540,14 +693,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                         continue
                     if self.blocks_to_swap:
                         self.offloader.wait_for_block(layer_index)
-                    if self.gradient_checkpointing and self.training:
-                        if self.activation_offload:
-                            with torch.autograd.graph.save_on_cpu(pin_memory=self.activation_offload_pin_memory):
-                                x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, use_reentrant=False)
-                        else:
-                            x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, use_reentrant=False)
-                    else:
-                        x = layer(x, rope, modulation)
+                    x = self._forward_block(layer, x, rope, modulation, frozen_layers[layer_index])
                     if self.blocks_to_swap:
                         self.offloader.submit_move_blocks(self.layers, layer_index)
                 x = _rms_norm_input(self.final_norm_video, x[:, :video_len].to(self.final_norm_video.weight.dtype))
@@ -595,14 +741,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
                 continue
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(layer_index)
-            if self.gradient_checkpointing and self.training:
-                if self.activation_offload:
-                    with torch.autograd.graph.save_on_cpu(pin_memory=self.activation_offload_pin_memory):
-                        x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, full_mask, use_reentrant=False)
-                else:
-                    x = torch.utils.checkpoint.checkpoint(layer, x, rope, modulation, full_mask, use_reentrant=False)
-            else:
-                x = layer(x, rope, modulation, attn_mask=full_mask)
+            x = self._forward_block(layer, x, rope, modulation, frozen_layers[layer_index], attn_mask=full_mask)
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks(self.layers, layer_index)
         x = _rms_norm_input(self.final_norm_video, x[:, :video_len].to(self.final_norm_video.weight.dtype))

@@ -4,12 +4,12 @@
 resolve_step_clean_end / parse_moss_sigma_schedule_config / MossAdaptiveCleanEndState /
 MossCleanEndTracker / format_moss_sigma_log / format_moss_adaptive_window_log。
 覆盖边界：clean_end_share 确定性、目标占比精度与下界、单次 1% uniform、None 与旧实现逐元素一致、
-低噪声分量 mask 不改变随机流；旧四段曲线端点与中点、短训压缩、自定义 min/max 夹取；
+低噪声分量 mask 不改变随机流且 uniform 覆盖后清除；旧四段曲线端点与中点、短训压缩、自定义 min/max 夹取；
 按 epoch 循环曲线的四阶段比例、周期性、循环 epoch 配置解析（默认 2、0 回旧曲线、非整数回退、越界夹取）；
 呼吸回拉的区间/门槛/周期；自适应 v2 固定分桶（原生 clean / 混合 clean / noisy）、原生 clean 与 noisy
 各 >=16 样本结算、混合 clean 不满足控制桶门槛、首窗建基线、log loss 效应量与 z 双门控、高方差拦截、
-置信度比例步长、衰减泄漏、非有限丢弃、bias 硬限幅与先加后夹、bias 只在抬升/精修期生效、
-tracker actual 占比只统计有限样本与 mask 透传、窗口充分统计量日志；非法配置回退与告警。
+置信度比例步长、衰减泄漏、非有限丢弃、bias 无硬限幅累积且目标只夹可达区间、bias 只在抬升/精修期生效、
+tracker actual 占比只统计有限样本、mask 透传、defer_adaptive 暂存/提交/丢弃、窗口充分统计量日志；非法配置回退与告警。
 测试约束：仅 CPU、轻量张量、不加载真实权重。
 """
 
@@ -95,12 +95,18 @@ class MossSigmaSamplingTest(unittest.TestCase):
         self.assertEqual(mask.dtype, torch.bool)
         q = (0.38 - MOSS_NATIVE_CLEAN_END_SHARE) / (1.0 - MOSS_NATIVE_CLEAN_END_SHARE)
         self.assertLess(abs(float(mask.float().mean()) - q), 0.02)
-        # 最外层 1% uniform 可能改写少量混合分量的最终 sigma，其余 mask 样本应保持低噪声。
-        self.assertGreater(float((masked_sigmas[mask] <= 0.5).float().mean()), 0.98)
+        # 最外层 1% uniform 改写样本会清除对应 mask，剩余 mask 样本必须仍是低噪声分量。
+        self.assertTrue(bool((masked_sigmas[mask] <= 0.5).all()))
         native_sigmas, native_mask = sample_moss_sigmas(256, "cpu", torch.Generator().manual_seed(55), MOSS_NATIVE_CLEAN_END_SHARE, return_mixture_mask=True)
         expected_native = sample_moss_sigmas(256, "cpu", torch.Generator().manual_seed(55), MOSS_NATIVE_CLEAN_END_SHARE)
         self.assertTrue(bool(torch.equal(native_sigmas, expected_native)))
         self.assertFalse(bool(native_mask.any()))
+
+    def test_mixture_mask_clears_uniform_overrides(self):
+        with patch("lib.moss_sigma_schedule.MOSS_SIGMA_UNIFORM", 1.0):
+            sigmas, mask = sample_moss_sigmas(512, "cpu", torch.Generator().manual_seed(31), 0.38, return_mixture_mask=True)
+        self.assertFalse(bool(mask.any()))
+        self.assertTrue(bool(((sigmas >= 1e-6) & (sigmas <= 1.0)).all()))
 
     def test_none_path_uses_pure_logit_normal_when_uniform_disabled(self):
         with patch("lib.moss_sigma_schedule.MOSS_SIGMA_UNIFORM", 0.0):
@@ -266,17 +272,23 @@ class MossSigmaStepAndBreatheTest(unittest.TestCase):
         self.assertTrue(breathe)
         self.assertAlmostEqual(target, 0.30)
 
-    def test_bias_is_bounded_added_then_clamped_to_user_range(self):
-        # 抬升期中点 base=0.25，正 bias 夹到 +0.08 后叠加到 0.33。
+    def test_bias_unbounded_and_target_clamped_only_to_reachable_range(self):
+        # bias 无 ±0.08 硬限幅：抬升中点 base=0.25，bias=0.5 直接叠加到 0.75。
         target, _, _ = resolve_step_clean_end(425, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.5)
-        self.assertAlmostEqual(target, 0.25 + 0.08)
-        # 精修主期 base=0.38 已到 r_max：正 bias 被用户上界夹回 0.38。
+        self.assertAlmostEqual(target, 0.75)
+        # 精修主期 base=0.38：bias=0.5 到 0.88，不受用户 max 和旧 0.46 上限限制。
         target, _, _ = resolve_step_clean_end(700, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=0.5)
-        self.assertAlmostEqual(target, 0.38)
-        # 负 bias 夹到 -0.08 后把 0.38 拉到 0.30。
+        self.assertAlmostEqual(target, 0.88)
+        # 负 bias=-0.5：夹到原生可达下限。
         target, _, _ = resolve_step_clean_end(700, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.5)
+        self.assertAlmostEqual(target, MOSS_NATIVE_CLEAN_END_SHARE)
+        # 负 bias=-0.08：0.38 拉到 0.30。
+        target, _, _ = resolve_step_clean_end(700, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.08)
         self.assertAlmostEqual(target, 0.30)
-        # 结构期 base=r_min：负 bias 被用户下界夹回 0.12。
+        # 抬升起点 base=0.12：负 bias 可越过用户下界，但不能低于原生可达下限。
+        target, _, _ = resolve_step_clean_end(300, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.5)
+        self.assertAlmostEqual(target, MOSS_NATIVE_CLEAN_END_SHARE)
+        # 结构期不应用 bias。
         target, _, _ = resolve_step_clean_end(10, 1000, 0.12, 0.38, breathe_enabled=False, effective_batch=1, bias=-0.08)
         self.assertAlmostEqual(target, 0.12)
 
@@ -452,21 +464,21 @@ class MossAdaptiveStateTest(unittest.TestCase):
         self.assertEqual(state.last_window.action, "hold")
         self.assertAlmostEqual(state.bias, 0.015 * 0.95)
 
-    def test_bias_hard_clamp(self):
+    def test_bias_accumulates_without_hard_clamp(self):
         state = MossAdaptiveCleanEndState()
         self._settle_window(state, 1.0, 1.0)
         noisy_mean = 1.0
         for _ in range(8):
             noisy_mean *= 1.10
             self._settle_window(state, 0.95, noisy_mean)
-        self.assertAlmostEqual(state.bias, -0.08)
+        self.assertAlmostEqual(state.bias, -0.1346, places=4)
         state = MossAdaptiveCleanEndState()
         self._settle_window(state, 1.0, 1.0)
         clean_mean = 1.0
         for _ in range(8):
             clean_mean *= 1.10
             self._settle_window(state, clean_mean, 1.0)
-        self.assertAlmostEqual(state.bias, 0.08)
+        self.assertAlmostEqual(state.bias, 0.1010, places=4)
 
     def test_non_finite_samples_are_dropped(self):
         state = MossAdaptiveCleanEndState()
@@ -562,6 +574,36 @@ class MossCleanEndTrackerAndLogTest(unittest.TestCase):
         self.assertEqual(stats.native_clean_count, 16)
         self.assertEqual(stats.mix_clean_count, 16)
         self.assertEqual(stats.noisy_count, 16)
+
+    def test_tracker_defers_and_commits_adaptive_observations(self):
+        state = MossAdaptiveCleanEndState()
+        tracker = MossCleanEndTracker(state)
+        losses = torch.ones(16, dtype=torch.float32)
+        self.assertFalse(tracker.record(torch.full((16,), 0.3), losses, defer_adaptive=True))
+        self.assertEqual(state.settled_windows, 0)
+        self.assertEqual(tracker.window_samples, 16)
+        self.assertFalse(tracker.record(torch.full((16,), 0.8), losses, defer_adaptive=True))
+        self.assertEqual(state.settled_windows, 0)
+        windows = tracker.commit_pending_adaptive()
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(state.settled_windows, 1)
+        self.assertIsNotNone(state.last_window)
+        self.assertEqual(state.last_window.native_clean_count, 16)
+        self.assertEqual(state.last_window.noisy_count, 16)
+        self.assertEqual(tracker.commit_pending_adaptive(), [])
+
+    def test_tracker_discards_pending_adaptive_observations(self):
+        state = MossAdaptiveCleanEndState()
+        tracker = MossCleanEndTracker(state)
+        losses = torch.ones(16, dtype=torch.float32)
+        tracker.record(torch.full((16,), 0.3), losses, defer_adaptive=True)
+        tracker.record(torch.full((16,), 0.8), losses, defer_adaptive=True)
+        self.assertEqual(tracker.discard_pending_adaptive(), 2)
+        self.assertEqual(state.settled_windows, 0)
+        self.assertEqual(state.window_native_count, 0)
+        self.assertEqual(state.window_noisy_count, 0)
+        self.assertEqual(tracker.commit_pending_adaptive(), [])
+        self.assertEqual(tracker.discard_pending_adaptive(), 0)
 
     def test_tracker_mismatched_lengths_raise(self):
         tracker = MossCleanEndTracker()

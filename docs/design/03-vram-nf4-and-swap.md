@@ -96,8 +96,8 @@ batch→1
 ## 3. 显存管理开关
 
 - `gradient_checkpointing`（默认 `true`）：`moss_mmdit.MOSSImageTransformer.enable_gradient_checkpointing()` 设置标志；forward 中每个主 block 用 `torch.utils.checkpoint.checkpoint(layer, ..., use_reentrant=False)`，仅 `self.training` 时生效。
-- `moss_activation_offload`：默认随 checkpoint 开启；启用后 `enable_activation_offload(pin_memory=True)`，checkpoint 输入通过 `torch.autograd.graph.save_on_cpu(pin_memory=True)` 保存到 pinned CPU。没有 checkpoint 时入口打印告警并忽略。
-- `moss_empty_cache_interval`：`resolve_empty_cache_interval` 非法值回退默认（NF4 `1`、BF16 `50`），下限 1。
+- `moss_activation_offload`：默认随 checkpoint 开启；启用后 `enable_activation_offload(pin_memory=True)`，由 `lib/moss_activation_offload.py` 在 pinned CPU 与 GPU 之间异步搬运 checkpoint 输入，大张量按单槽 lookahead 预取，小张量留在 GPU。没有 checkpoint 时入口打印告警并忽略。
+- `moss_empty_cache_interval`：`resolve_empty_cache_interval` 默认 `50`（NF4/BF16 均如此），非法值回退 50，下限 1；默认不再每步清 allocator 缓存。
 - 每 50 步固定 `gc.collect()`，与 empty_cache 解耦，避免每步全堆扫描。
 
 ## 4. Block Swap 引擎

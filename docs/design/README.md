@@ -22,6 +22,12 @@ data/training-scripts/
     ├── moss_support.py          拓扑扫描/预检/flow batch/分层规格/注意力探针/分层解析
     ├── moss_nf4.py              NF4 流式加载器（逐 key 量化，峰值不放大）
     ├── moss_lora.py             PEFT/LyCORIS 注入、分层参数组、导出与续训校验
+    ├── moss_peft_dora.py        PEFT DoRA 行范数缓存与 addmm 融合前向
+    ├── moss_lycoris_dora.py     LyCORIS NF4 DoRA 旁路与行范数缓存
+    ├── moss_lycoris_fast.py     LoCon/LoHa/LoKR/DyLoRA 融合 bypass
+    ├── moss_train_helpers.py    保存/元数据/缓存/激活卸载等训练辅助
+    ├── moss_train_support.py    CLI、续训恢复、注意力选择与采样回调
+    ├── moss_activation_offload.py checkpoint 输入异步 pinned CPU 卸载
     ├── moss_cache.py            文本嵌入缓存与 DiT latent 缓存
     ├── moss_encoder.py          Qwen3.5-9B 加载、chat template、逐条编码
     ├── moss_vram_guard.py       启动预算、降级顺序、每步红线
@@ -69,7 +75,7 @@ FLUX.2 VAE ─────►│ latent 缓存：VAE encode → BN → 2×2 patc
 
 - 训练入口从不加载完整 BF16 5B DiT 到 8 GiB 卡：NF4 在读取每个权重时逐层量化；`text_embedder.*` 也量化。
 - 训练阶段不加载文本编码器；采样所需提示词与负向提示词必须提前写入文本缓存。
-- LoRA 适配器与优化器主权重保持 fp32（fp32 混合精度除外）；导出时权重按 `save_precision` 转换，`.alpha` 始终 fp32。
+- LoRA 适配器与优化器主权重保持 fp32（fp32 混合精度除外）；导出时权重按 `save_precision` 转换，`.alpha` 与 `.dora_scale` 始终 fp32。
 - 任何静默忽略都尽量变成显式告警或报错：配置越界回退有 `[WARN]`，不安全续训直接 `[ERROR]` 退出。
 - 随机流由 `lib/saver.py` 捕获/恢复 Python、NumPy、PyTorch CPU/CUDA RNG，使续训可复现。
 - 日志前缀是机器可读契约：`step N/M, epoch ...` 供 Electron 解析；`[MOSS sigma]`、`[MOSS residual]`、`[INFO]`、`[WARN]`、`[ERROR]` 为固定前缀。
@@ -81,7 +87,7 @@ FLUX.2 VAE ─────►│ latent 缓存：VAE encode → BN → 2×2 patc
 | [01 训练入口与主循环](01-training-entry-and-loop.md) | CLI、配置键、预检、启动顺序、训练循环、非有限守卫、停止 | `moss_train_network.py` |
 | [02 数据预处理与缓存](02-data-and-cache.md) | 数据集 manifest/分桶、caption、文本编码与缓存、VAE latent 缓存、翻转 | `lib/moss_encoder.py`、`lib/moss_cache.py` |
 | [03 显存守卫、NF4 加载与 Block Swap](03-vram-nf4-and-swap.md) | NF4 流式加载、8 GiB 预算、降级、红线、激活卸载、block swap 与槽位复用 | `lib/moss_nf4.py`、`lib/moss_vram_guard.py`、`lib/moss_offload.py`、`lib/krea2_offloader.py` |
-| [04 LoRA 算法与分层训练](04-lora-algorithms-and-layered.md) | PEFT/LyCORIS、目标拓扑、DoRA/NF4 限制、锁层/倍率/rank/alpha、优化器 | `lib/moss_lora.py`、`lib/moss_support.py`、`lib/optimizer.py` |
+| [04 LoRA 算法与分层训练](04-lora-algorithms-and-layered.md) | PEFT/LyCORIS、目标拓扑、DoRA（含 NF4）、融合 bypass、锁层/倍率/rank/alpha、优化器 | `lib/moss_lora.py`、`lib/moss_peft_dora.py`、`lib/moss_lycoris_dora.py`、`lib/moss_lycoris_fast.py`、`lib/moss_support.py`、`lib/optimizer.py` |
 | [05 前向模式、注意力与数值精度](05-attention-and-forward-modes.md) | sequential/batched、变长 mask、RoPE、sdpa/cudnn/flash/xformers、fp32 残差修复 | `moss_mmdit.py`、`lib/moss_support.py` |
 | [06 动态 Clean-end 噪声调度](moss-dynamic-clean-end-design.md) | native/auto_progress/auto_adaptive、按 epoch 循环四阶段曲线（0 回旧单次曲线）、呼吸回拉、v2 固定分桶/置信度门控 PI 偏置、窗口日志 | `lib/moss_sigma_schedule.py` |
 | [07 残差稳定性与遥测](moss-residual-stability-design.md) | BF16 fp32_residual、42 层统计、相对中位数热力图、Top-3 日志 | `lib/moss_residual_telemetry.py` |

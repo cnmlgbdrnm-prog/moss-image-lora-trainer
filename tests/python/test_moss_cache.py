@@ -17,12 +17,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "data", "training-scripts"))
 
+from lib import moss_cache as moss_cache_module
 from lib.dataset import BucketBatchSampler, ImageCaptionDataset
 from lib.moss_cache import (
     MossLatentCache,
@@ -91,6 +91,39 @@ class MossTextCacheTest(unittest.TestCase):
             self.assertEqual(first, {"encoded": 3, "cached": 0, "total": 3})
             second = cache.precache(["a", "b", ""], encoder)
             self.assertEqual(second, {"encoded": 0, "cached": 3, "total": 3})
+
+    def test_text_cache_get_valid_slices_and_reuses_memory(self):
+        with tempfile.TemporaryDirectory() as root:
+            cache = MossTextCache(root, "fp")
+            embeds = torch.arange(5 * 4, dtype=torch.float32).reshape(5, 4)
+            mask = torch.tensor([True, False, True, True, False])
+            cache.save("prompt", embeds, mask)
+            first_embeds, first_mask = cache.get("prompt", "cpu", torch.float32)
+            self.assertEqual(tuple(first_embeds.shape), (1, 5, 4))
+            self.assertEqual(tuple(first_mask.shape), (1, 5))
+            first_embeds[0, 0, 0] = -999.0
+            fresh_embeds, _ = cache.get("prompt", "cpu", torch.float32)
+            self.assertEqual(float(fresh_embeds[0, 0, 0]), 0.0)
+            os.remove(cache._path_for("prompt"))
+            valid, length = cache.get_valid("prompt", "cpu", torch.float32)
+            self.assertEqual(length, 3)
+            self.assertEqual(tuple(valid.shape), (3, 4))
+            torch.testing.assert_close(valid, embeds[mask])
+
+    def test_text_cache_lru_is_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            cache = MossTextCache(root, "fp")
+            cache.save("a", torch.zeros(4, 4), torch.ones(4, dtype=torch.bool))
+            cache.save("b", torch.ones(4, 4), torch.ones(4, dtype=torch.bool))
+            entry_bytes = 4 * 4 * 4 + 4
+            cache._memory_limit_bytes = entry_bytes
+            cache.get("a", "cpu", torch.float32)
+            cache.get("b", "cpu", torch.float32)
+            self.assertEqual(list(cache._memory), ["b"])
+            os.remove(cache._path_for("a"))
+            with self.assertRaises(KeyError):
+                cache.get("a", "cpu", torch.float32)
+            self.assertTrue(cache.has("b"))
 
 
 class MossLatentConversionTest(unittest.TestCase):
@@ -173,12 +206,7 @@ class MossLatentDatasetTest(unittest.TestCase):
             Image.new("RGB", (64, 64), color=(index * 30, 0, 0)).save(os.path.join(root, f"img{index}.png"))
             with open(os.path.join(root, f"img{index}.txt"), "w", encoding="utf-8") as handle:
                 handle.write(f"caption {index}")
-        return ImageCaptionDataset(
-            data_dir=root,
-            resolution=64,
-            enable_bucket=False,
-            cache_latents=False,
-        )
+        return ImageCaptionDataset(data_dir=root, resolution=64, enable_bucket=False, cache_latents=False)
 
     def test_precache_and_getitem(self):
         with tempfile.TemporaryDirectory() as root:
@@ -201,20 +229,17 @@ class MossLatentDatasetTest(unittest.TestCase):
             image_path = os.path.join(root, "img.png")
             Image.new("RGB", (64, 64)).save(image_path)
             base = SimpleNamespace(
-                samples=[
-                    SimpleNamespace(
-                        image_path=image_path,
-                        source=SimpleNamespace(id="legacy", caption_extension=".txt"),
-                    )
-                ],
+                samples=[SimpleNamespace(image_path=image_path, source=SimpleNamespace(id="legacy", caption_extension=".txt"))],
                 buckets=None,
                 resolution=64,
                 resolution_h=64,
                 calls=[],
             )
+
             def _load_and_process_image(path, target_w, target_h, **kwargs):
                 base.calls.append(kwargs)
                 return torch.zeros(3, target_h, target_w), False, 0, 0
+
             base._load_and_process_image = _load_and_process_image
             cache = MossLatentCache(os.path.join(root, "cache"), "fp")
             precache_latents(base, cache, FakeFlux2Vae(), "cpu", progress_every=0)
@@ -227,13 +252,7 @@ class MossLatentDatasetTest(unittest.TestCase):
             Image.new("RGB", (64, 64)).save(image_path)
             with open(os.path.join(root, "img.txt"), "w", encoding="utf-8") as handle:
                 handle.write("caption")
-            base = ImageCaptionDataset(
-                data_dir=root,
-                resolution=64,
-                enable_bucket=False,
-                flip_aug=True,
-                cache_latents=False,
-            )
+            base = ImageCaptionDataset(data_dir=root, resolution=64, enable_bucket=False, flip_aug=True, cache_latents=False)
             vae = FakeFlux2Vae()
             vae.forced_latent = torch.arange(32 * 8 * 8, dtype=torch.float32).reshape(1, 32, 8, 8)
             cache = MossLatentCache(os.path.join(root, "cache"), "fp")
@@ -256,20 +275,9 @@ class MossLatentDatasetTest(unittest.TestCase):
             image.save(image_path)
             with open(os.path.join(root, "img.txt"), "w", encoding="utf-8") as handle:
                 handle.write("caption")
-            dataset = ImageCaptionDataset(
-                data_dir=root,
-                resolution=(64, 64),
-                enable_bucket=False,
-                flip_aug=True,
-                random_crop=True,
-                cache_latents=False,
-            )
-            first, did_flip, _, _ = dataset._load_and_process_image(
-                image_path, 64, 64, _flip=False, _random_crop=False
-            )
-            second, _, _, _ = dataset._load_and_process_image(
-                image_path, 64, 64, _flip=False, _random_crop=False
-            )
+            dataset = ImageCaptionDataset(data_dir=root, resolution=(64, 64), enable_bucket=False, flip_aug=True, random_crop=True, cache_latents=False)
+            first, did_flip, _, _ = dataset._load_and_process_image(image_path, 64, 64, _flip=False, _random_crop=False)
+            second, _, _, _ = dataset._load_and_process_image(image_path, 64, 64, _flip=False, _random_crop=False)
             self.assertFalse(did_flip)
             self.assertTrue(torch.equal(first, second))
             # 左半红、右半蓝：规范朝向不得镜像（红通道左侧更高）。
@@ -288,19 +296,11 @@ class MossLatentDatasetTest(unittest.TestCase):
         # BucketBatchSampler；缺 bucket_key_for_index 会在构造期 AttributeError。
         with tempfile.TemporaryDirectory() as root:
             for index, size in enumerate(((64, 64), (48, 80))):
-                Image.new("RGB", size, color=(index * 30, 0, 0)).save(
-                    os.path.join(root, f"img{index}.png")
-                )
+                Image.new("RGB", size, color=(index * 30, 0, 0)).save(os.path.join(root, f"img{index}.png"))
                 with open(os.path.join(root, f"img{index}.txt"), "w", encoding="utf-8") as handle:
                     handle.write(f"caption {index}")
             base = ImageCaptionDataset(
-                data_dir=root,
-                resolution=64,
-                enable_bucket=True,
-                min_bucket_reso=32,
-                max_bucket_reso=64,
-                bucket_reso_steps=16,
-                cache_latents=False,
+                data_dir=root, resolution=64, enable_bucket=True, min_bucket_reso=32, max_bucket_reso=64, bucket_reso_steps=16, cache_latents=False
             )
             cache = MossLatentCache(os.path.join(root, "cache"), "fp")
             dataset = MossLatentDataset(base, cache)
@@ -308,6 +308,46 @@ class MossLatentDatasetTest(unittest.TestCase):
             sampler = BucketBatchSampler(dataset, batch_size=1)
             self.assertTrue(sampler.groups)
             self.assertEqual(sum(len(indices) for indices in sampler.groups.values()), len(base))
+
+    def test_dataset_caches_latent_and_caption_reads(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = self._make_dataset(root)
+            vae = FakeFlux2Vae()
+            cache = MossLatentCache(os.path.join(root, "cache"), "fp")
+            precache_latents(base, cache, vae, "cpu", progress_every=0)
+            dataset = MossLatentDataset(base, cache)
+            real_get = cache.get
+            calls = []
+
+            def counting_get(*args, **kwargs):
+                calls.append(args)
+                return real_get(*args, **kwargs)
+
+            with (
+                patch.object(cache, "get", side_effect=counting_get),
+                patch.object(moss_cache_module, "_find_caption", wraps=moss_cache_module._find_caption) as find_caption,
+            ):
+                first = dataset[0]
+                second = dataset[0]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(find_caption.call_count, 1)
+            self.assertTrue(torch.equal(first["latents"], second["latents"]))
+            self.assertEqual(first["caption"], second["caption"])
+
+    def test_dataset_latent_memory_limit_falls_back_to_disk(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = self._make_dataset(root)
+            cache = MossLatentCache(os.path.join(root, "cache"), "fp")
+            precache_latents(base, cache, FakeFlux2Vae(), "cpu", progress_every=0)
+            dataset = MossLatentDataset(base, cache)
+            dataset._latent_memory_limit_bytes = 0
+            real_get = cache.get
+            calls = []
+            with patch.object(cache, "get", side_effect=lambda *a, **k: (calls.append(a), real_get(*a, **k))[1]):
+                dataset[0]
+                dataset[0]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(dataset._latent_memory), 0)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """MOSS-Image 训练噪声调度 — sigma 混合采样、Clean-end 进度曲线、自适应限幅与日志统计。
 
 职责：集中实现截断 logit-normal + 1% uniform 的基础 sigma 采样、Clean-end 低噪声分量混合与分量 mask、
-training 配置解析与回退、四段进度目标曲线与按 epoch 循环曲线、呼吸回拉、auto_adaptive v2 分桶窗口/置信度门控/衰减 PI 控制器和日志行格式化。
+training 配置解析与回退、四段进度目标曲线与按 epoch 循环曲线、呼吸回拉、auto_adaptive v2 分桶窗口/置信度门控/带死区与衰减的阈值化 z-score 增量控制器和日志行格式化。
 输入输出：batch 大小/设备/随机数生成器/可选目标占比 → sigma 张量与可选低噪声分量 mask；training 配置 →
 `MossSigmaScheduleConfig`；步数/总步数与用户区间 → 目标占比与呼吸状态；逐样本 loss/sigma/mask →
 自适应 bias、窗口充分统计量与日志；日志字段 → "[MOSS sigma]" 与 "[MOSS adaptive]" 摘要行。
@@ -44,7 +44,6 @@ MOSS_CLEAN_END_CYCLE_DETAIL_END = 0.80
 MOSS_CLEAN_END_BREATHE_MIN_STEPS = 150
 MOSS_CLEAN_END_BREATHE_MIN_EXPOSURES = 1200
 MOSS_CLEAN_END_ADAPTIVE_WINDOW = 16
-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT = 0.08
 MOSS_CLEAN_END_ADAPTIVE_STEP_UP = 0.015
 MOSS_CLEAN_END_ADAPTIVE_STEP_DOWN = 0.02
 MOSS_CLEAN_END_ADAPTIVE_EMA_ALPHA = 0.95
@@ -98,8 +97,8 @@ def sample_moss_sigmas(
     clean_end_share=None 时随机数抽取顺序保持 [quantile, uniform_mask, uniform]，
     结果与旧实现逐元素一致。
 
-    return_mixture_mask=True 时返回 (sigmas, mixture_mask)，mask 标记该样本是否来自
-    低噪声 Kumaraswamy 分量（最外层 1% uniform 仍可能改写最终 sigma）；不改变任何随机数
+    return_mixture_mask=True 时返回 (sigmas, mixture_mask)，mask 标记最终样本是否来自
+    低噪声 Kumaraswamy 分量；最外层 1% uniform 改写样本时清除对应 mask，不改变任何随机数
     抽取次数或顺序，默认 False 保持旧返回类型。
     """
     if int(batch_size) <= 0:
@@ -121,7 +120,7 @@ def sample_moss_sigmas(
     uniform = torch.rand(size, device=device, generator=generator, dtype=torch.float32)
     result = torch.where(uniform_mask, uniform, sigmas).clamp(min=MOSS_SIGMA_MIN, max=1.0)
     if return_mixture_mask:
-        return result, mixture_mask
+        return result, mixture_mask & ~uniform_mask
     return result
 
 
@@ -308,8 +307,9 @@ def resolve_step_clean_end(
 
     循环模式（cycle_epochs>0）按每轮内进度判定结构/抬升/精修/冷却，旧模式按全局进度；
     breathe 仅在精修主期且满足步数/看图量门槛时生效（循环模式按单轮步数计算周期）；
-    自适应偏置先夹到 ±0.08，只在抬升期与精修主期生效，结构期与冷却期保持曲线本身；
-    生效后加到基础目标再夹进用户 [r_min, r_max]。
+    自适应偏置不设硬限幅，只在抬升期与精修主期生效，结构期与冷却期保持曲线本身；
+    生效后加到基础目标，不再按用户 [r_min, r_max] 夹取，只夹到可达区间
+    [MOSS_NATIVE_CLEAN_END_SHARE, 1.0]，让精修期向上、抬升期向下都能真正改变目标。
     """
     total = max(1, int(total_steps))
     p = min(1.0, max(0.0, float(global_step) / total))
@@ -338,8 +338,7 @@ def resolve_step_clean_end(
                 base = min(r_max, max(r_min, MOSS_CLEAN_END_BREATHE_SHARE))
                 breathe_active = True
     if warmup_end <= phase_p < detail_end:
-        bounded_bias = min(MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, max(-MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT, float(bias)))
-        target = min(r_max, max(r_min, base + bounded_bias))
+        target = min(1.0, max(MOSS_NATIVE_CLEAN_END_SHARE, base + float(bias)))
     else:
         target = base
     return target, breathe_active, p
@@ -367,21 +366,20 @@ class MossAdaptiveWindowStats:
 
 
 class MossAdaptiveCleanEndState:
-    """auto_adaptive v2 的翻滚窗口状态：固定分布分桶 log loss + 置信度门控 + 衰减 PI 控制器。
+    """auto_adaptive v2 的翻滚窗口状态：固定分布分桶 log loss + 置信度门控 + 带衰减的阈值化增量控制器。
 
     三个固定分布桶：原生 clean（sigma<=0.5 且非低噪声分量）、混合 clean（低噪声分量且
     最终 sigma<=0.5）、noisy（sigma>0.5）。控制信号只使用原生 clean 与 noisy：混合 clean
     占比随目标占比 r 变化，若并入 clean 会引入组成混杂；它仍累计充分统计量用于诊断和回放。
     原生 clean 与 noisy 各累计到 >=16 个有限样本才结算；首窗只建基线；后续窗口对
     log(loss) 变化做 Welch 标准误估计，要求同时超过效应量门槛与 z 置信度门槛；bias 每窗
-    先乘 decay 再叠加置信度加权的步长，硬限幅 ±0.08。
+    先乘 decay 再叠加置信度加权的步长，不设硬限幅，目标只夹可达区间。
     """
 
     def __init__(
         self,
         *,
         window_min_samples: int = MOSS_CLEAN_END_ADAPTIVE_WINDOW,
-        bias_limit: float = MOSS_CLEAN_END_ADAPTIVE_BIAS_LIMIT,
         step_up_max: float = MOSS_CLEAN_END_ADAPTIVE_STEP_UP,
         step_down_max: float = MOSS_CLEAN_END_ADAPTIVE_STEP_DOWN,
         z_threshold: float = MOSS_CLEAN_END_ADAPTIVE_Z_THRESHOLD,
@@ -391,7 +389,6 @@ class MossAdaptiveCleanEndState:
         lag_effect: float = MOSS_CLEAN_END_ADAPTIVE_SLOW_GAP,
     ) -> None:
         self.window_min_samples = max(1, int(window_min_samples))
-        self.bias_limit = max(0.0, float(bias_limit))
         self.step_up_max = max(0.0, float(step_up_max))
         self.step_down_max = max(0.0, float(step_down_max))
         self.z_threshold = float(z_threshold)
@@ -451,6 +448,7 @@ class MossAdaptiveCleanEndState:
                 continue
             log_loss = math.log(max(float(loss_value), MOSS_CLEAN_END_ADAPTIVE_LOG_EPS))
             if sigma <= MOSS_CLEAN_END_CLEAN_THRESHOLD:
+                # 展示用 raw loss EMA：同时累计 native 与 mix clean；控制判据只使用 native 桶的 log loss。
                 self.ema_clean = self._ema(self.ema_clean, float(loss_value))
                 if is_mixture:
                     self.window_mix_count += 1
@@ -484,9 +482,6 @@ class MossAdaptiveCleanEndState:
         variance = (total_sq - count * mean * mean) / (count - 1)
         return mean, max(0.0, variance)
 
-    def _clamp_bias(self, value: float) -> float:
-        return min(self.bias_limit, max(-self.bias_limit, value))
-
     def _settle_bias_update(self, native_mean: float, native_var: float, noisy_mean: float, noisy_var: float) -> tuple[float | None, float | None, str, float]:
         """返回 (z_lag, z_rebound, action, 新 bias)；首窗只建基线。"""
         if self.prev_native_clean_mean is None or self.prev_noisy_mean is None:
@@ -507,11 +502,11 @@ class MossAdaptiveCleanEndState:
         decayed_bias = self.decay * self.bias
         if delta_noisy > self.rebound_effect and z_rebound > self.z_threshold:
             magnitude = min(self.step_down_max, self.z_gain * (z_rebound - self.z_threshold))
-            return z_lag, z_rebound, "down", self._clamp_bias(decayed_bias - magnitude)
+            return z_lag, z_rebound, "down", decayed_bias - magnitude
         if gap > self.lag_effect and z_lag > self.z_threshold:
             magnitude = min(self.step_up_max, self.z_gain * (z_lag - self.z_threshold))
-            return z_lag, z_rebound, "up", self._clamp_bias(decayed_bias + magnitude)
-        return z_lag, z_rebound, "hold", self._clamp_bias(decayed_bias)
+            return z_lag, z_rebound, "up", decayed_bias + magnitude
+        return z_lag, z_rebound, "hold", decayed_bias
 
     def _maybe_settle(self) -> bool:
         if self.window_native_count < self.window_min_samples or self.window_noisy_count < self.window_min_samples:
@@ -561,7 +556,12 @@ class MossAdaptiveCleanEndState:
 
 
 class MossCleanEndTracker:
-    """日志统计：有限样本的 actual 占比窗口 + 分桶 loss EMA（仅展示，不参与自适应判据）。"""
+    """日志统计：有限样本的 actual 占比窗口 + 分桶 raw loss EMA（仅展示，不参与自适应判据）。
+
+    adaptive_state 存在时，record(..., defer_adaptive=True) 只更新展示计数并把已搬运到 CPU 的
+    样本暂存到 pending；训练循环在梯度累积组确认可更新后 commit_pending_adaptive() 提交窗口，
+    整组被跳过时 discard_pending_adaptive() 丢弃，避免非有限梯度组污染控制统计。
+    """
 
     def __init__(self, adaptive_state: MossAdaptiveCleanEndState | None = None) -> None:
         self.adaptive_state = adaptive_state
@@ -569,6 +569,7 @@ class MossCleanEndTracker:
         self.window_clean = 0
         self._ema_clean: float | None = None
         self._ema_noisy: float | None = None
+        self._pending_adaptive: list[tuple[list[float], list[float], list[bool]]] = []
 
     @property
     def ema_clean(self) -> float | None:
@@ -582,7 +583,7 @@ class MossCleanEndTracker:
             return self.adaptive_state.ema_noisy
         return self._ema_noisy
 
-    def record(self, sigmas: torch.Tensor, per_sample_loss: torch.Tensor, mixture_mask: torch.Tensor | None = None) -> bool:
+    def record(self, sigmas: torch.Tensor, per_sample_loss: torch.Tensor, mixture_mask: torch.Tensor | None = None, *, defer_adaptive: bool = False) -> bool:
         sigma_values = sigmas.detach().to("cpu", torch.float64).reshape(-1)
         loss_values = per_sample_loss.detach().to("cpu", torch.float64).reshape(-1)
         if int(sigma_values.numel()) != int(loss_values.numel()):
@@ -601,6 +602,9 @@ class MossCleanEndTracker:
         sigma_list = sigma_values.tolist()
         loss_list = loss_values.tolist()
         if self.adaptive_state is not None:
+            if defer_adaptive:
+                self._pending_adaptive.append((loss_list, sigma_list, mixture_values))
+                return False
             return self.adaptive_state._observe_values(loss_list, sigma_list, mixture_values)
         for loss_value, sigma in zip(loss_list, sigma_list, strict=True):
             if not (math.isfinite(loss_value) and math.isfinite(sigma)):
@@ -610,6 +614,25 @@ class MossCleanEndTracker:
             else:
                 self._ema_noisy = MossAdaptiveCleanEndState._ema(self._ema_noisy, loss_value)
         return False
+
+    def commit_pending_adaptive(self) -> list[MossAdaptiveWindowStats]:
+        """提交累积组暂存样本到自适应状态，返回本次结算出的窗口统计（通常 0 或 1 个）。"""
+        if self.adaptive_state is None:
+            self._pending_adaptive.clear()
+            return []
+        pending, self._pending_adaptive = self._pending_adaptive, []
+        settled: list[MossAdaptiveWindowStats] = []
+        for loss_list, sigma_list, mixture_values in pending:
+            if self.adaptive_state._observe_values(loss_list, sigma_list, mixture_values):
+                if self.adaptive_state.last_window is not None:
+                    settled.append(self.adaptive_state.last_window)
+        return settled
+
+    def discard_pending_adaptive(self) -> int:
+        """丢弃当前累积组暂存样本（梯度非有限跳过更新时使用），返回丢弃的 micro-batch 数。"""
+        discarded = len(self._pending_adaptive)
+        self._pending_adaptive.clear()
+        return discarded
 
     def actual_share(self) -> float:
         if self.window_samples <= 0:

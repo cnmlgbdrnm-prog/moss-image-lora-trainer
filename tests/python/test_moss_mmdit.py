@@ -2,11 +2,13 @@
 
 被测对象：moss_mmdit.MOSSImageTransformer
 覆盖边界：2 层微小模型（dim 64）；变长文本掩码必须与裁剪后文本等价；梯度
-检查点在训练态与普通前向数值一致；skip_layers 确实跳过主 block；非法输入
+检查点在训练态与普通前向数值一致；冻结判定识别 LyCORIS 包装器中的可训练适配器；
+skip_layers 确实跳过主 block；非法输入
 报错而不是静默广播；可选 cuDNN / flash-attn / xformers 注意力后端的名称校验与数值接近 SDPA；
 batched 与 sequential 在变长文本、checkpoint 和 fp32_residual 下数值等价；block swap
 配合 sequential 拒绝 batch>1；masked attention 遵循 cudnn/sdpa，flash/xformers 显式回退；
-fp16 训练下文本块的归一化输出不得被 BF16 checkpoint 权重提升为 fp32。
+fp16 训练下文本块的归一化输出不得被 BF16 checkpoint 权重提升为 fp32；
+AdaLN-RMSNorm 调制与 gated residual 融合在 eager/compiled 路径下保持原数值路径与回退契约。
 测试约束：CPU、无真实权重；所有随机量固定种子，CUDA 用例在无卡时跳过。
 """
 
@@ -46,10 +48,7 @@ class MossMmditTest(unittest.TestCase):
         hidden, context, mask = self._inputs(batch=1, text_len=4)
         mask[0, 2:] = False
         padded = self.model(hidden, torch.tensor([0.5]), context, mask, return_dict=False)[0]
-        trimmed = self.model(
-            hidden, torch.tensor([0.5]), context[:, :2], torch.ones(1, 2, dtype=torch.bool),
-            return_dict=False,
-        )[0]
+        trimmed = self.model(hidden, torch.tensor([0.5]), context[:, :2], torch.ones(1, 2, dtype=torch.bool), return_dict=False)[0]
         torch.testing.assert_close(padded, trimmed, rtol=0, atol=0)
 
     def test_gradient_checkpointing_matches_plain_forward(self):
@@ -62,9 +61,7 @@ class MossMmditTest(unittest.TestCase):
 
         checkpointed_input = hidden.detach().clone().requires_grad_(True)
         self.model.enable_gradient_checkpointing()
-        checkpointed = self.model(
-            checkpointed_input, torch.tensor([0.3, 0.6]), context, mask, return_dict=False
-        )[0]
+        checkpointed = self.model(checkpointed_input, torch.tensor([0.3, 0.6]), context, mask, return_dict=False)[0]
         checkpointed.sum().backward()
         torch.testing.assert_close(plain, checkpointed, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(plain_grad, checkpointed_input.grad, rtol=1e-5, atol=1e-5)
@@ -92,9 +89,7 @@ class MossMmditTest(unittest.TestCase):
     def test_skip_layers_changes_output(self):
         hidden, context, mask = self._inputs(batch=1)
         base = self.model(hidden, torch.tensor([0.5]), context, mask, return_dict=False)[0]
-        skipped = self.model(
-            hidden, torch.tensor([0.5]), context, mask, return_dict=False, skip_layers=[0]
-        )[0]
+        skipped = self.model(hidden, torch.tensor([0.5]), context, mask, return_dict=False, skip_layers=[0])[0]
         self.assertFalse(torch.allclose(base, skipped))
 
     def test_skip_layers_ignored_when_block_swap_active(self):
@@ -112,14 +107,7 @@ class MossMmditTest(unittest.TestCase):
         base = self.model(hidden, torch.tensor([0.5]), context, mask, return_dict=False)[0]
         self.model.blocks_to_swap = 1
         self.model.offloader = _Offloader()
-        swapped = self.model(
-            hidden,
-            torch.tensor([0.5]),
-            context,
-            mask,
-            return_dict=False,
-            skip_layers=[0],
-        )[0]
+        swapped = self.model(hidden, torch.tensor([0.5]), context, mask, return_dict=False, skip_layers=[0])[0]
         # swap 激活时跳层被禁用：每一层都必须经过 offloader 队列。
         self.assertEqual(self.model.offloader.waited, [0, 1])
         torch.testing.assert_close(base, swapped, rtol=0, atol=0)
@@ -148,7 +136,7 @@ class MossMmditTest(unittest.TestCase):
 
 
 class MossMmditOffloadTest(unittest.TestCase):
-    """激活重算输入卸载：默认关闭、CPU no-op、CUDA 数值等价且确实走 save_on_cpu。"""
+    """激活重算输入卸载：默认关闭、CPU no-op、CUDA 数值等价且确实走异步卸载上下文。"""
 
     def test_activation_offload_disabled_by_default(self):
         model = tiny_moss_model(num_layers=2)
@@ -160,6 +148,8 @@ class MossMmditOffloadTest(unittest.TestCase):
     def test_offload_matches_checkpointed_grads_and_uses_save_on_cpu(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA 不可用")
+        from moss_mmdit import activation_offload_context
+
         torch.manual_seed(7)
         model = tiny_moss_model(num_layers=2).to("cuda").train()
         hidden = torch.randn(1, 8, 4, 4, device="cuda")
@@ -172,14 +162,16 @@ class MossMmditOffloadTest(unittest.TestCase):
             model.enable_gradient_checkpointing()
             model.enable_activation_offload(offload, pin_memory=True)
             if offload:
-                with patch(
-                    "moss_mmdit.torch.autograd.graph.save_on_cpu",
-                    wraps=torch.autograd.graph.save_on_cpu,
-                ) as spy:
+                assert model._activation_offload_manager is not None
+                model._activation_offload_manager.threshold_bytes = 2000
+                with patch("moss_mmdit.activation_offload_context", wraps=activation_offload_context) as spy:
                     out = model(x, timestep, context, mask, return_dict=False)[0]
                     out.sum().backward()
                 spy.assert_called()
                 self.assertEqual(spy.call_count, model.config.num_layers)
+                stats = model._activation_offload_manager.stats()
+                self.assertGreaterEqual(stats["packed_large"], 1)
+                self.assertGreaterEqual(stats["prefetch_hits"], 1)
             else:
                 out = model(x, timestep, context, mask, return_dict=False)[0]
                 out.sum().backward()
@@ -194,20 +186,130 @@ class MossMmditOffloadTest(unittest.TestCase):
         torch.testing.assert_close(base_grad, offload_grad, rtol=1e-5, atol=1e-5)
 
 
+class FrozenPrefixCheckpointTest(unittest.TestCase):
+    """冻结前缀在输入无梯度时跳过 checkpoint；需要梯度的层仍保留 checkpoint。"""
+
+    def setUp(self):
+        from moss_mmdit import configure_forward_mode, configure_fp16_fix
+
+        configure_forward_mode("sequential")
+        configure_fp16_fix("none")
+        torch.manual_seed(29)
+
+    def tearDown(self):
+        from moss_mmdit import configure_forward_mode, configure_fp16_fix
+
+        configure_forward_mode("sequential")
+        configure_fp16_fix("none")
+
+    @staticmethod
+    def _inputs(batch=1, requires_grad=False):
+        hidden = torch.randn(batch, 8, 4, 4)
+        if requires_grad:
+            hidden.requires_grad_(True)
+        context = torch.randn(batch, 3, 32)
+        mask = torch.ones(batch, 3, dtype=torch.bool)
+        timestep = torch.tensor([0.5] if batch == 1 else [0.3, 0.6])
+        return hidden, timestep, context, mask
+
+    def test_frozen_prefix_skips_checkpoint_and_matches_plain(self):
+        model = tiny_moss_model(num_layers=2).train()
+        model.requires_grad_(False)
+        for parameter in model.layers[1].parameters():
+            parameter.requires_grad_(True)
+        hidden, timestep, context, mask = self._inputs()
+
+        model.disable_gradient_checkpointing()
+        plain = model(hidden, timestep, context, mask, return_dict=False)[0]
+        plain.square().mean().backward()
+        plain_grads = [parameter.grad.detach().clone() for parameter in model.layers[1].parameters()]
+        model.zero_grad(set_to_none=True)
+
+        model.enable_gradient_checkpointing()
+        model.enable_activation_offload(True, pin_memory=True)
+        from moss_mmdit import activation_offload_context
+
+        with patch("moss_mmdit.torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as checkpoint_spy:
+            with patch("moss_mmdit.activation_offload_context", wraps=activation_offload_context) as offload_spy:
+                out = model(hidden, timestep, context, mask, return_dict=False)[0]
+                out.square().mean().backward()
+        self.assertEqual(checkpoint_spy.call_count, 1)
+        self.assertIs(checkpoint_spy.call_args.args[0], model.layers[1])
+        self.assertEqual(offload_spy.call_count, 1)
+        torch.testing.assert_close(out, plain, rtol=1e-5, atol=1e-5)
+        for expected, parameter in zip(plain_grads, model.layers[1].parameters(), strict=True):
+            torch.testing.assert_close(parameter.grad, expected, rtol=1e-5, atol=1e-5)
+
+    def test_batched_frozen_prefix_skips_checkpoint(self):
+        from moss_mmdit import configure_forward_mode
+
+        configure_forward_mode("batched")
+        model = tiny_moss_model(num_layers=2).train()
+        model.requires_grad_(False)
+        for parameter in model.layers[1].parameters():
+            parameter.requires_grad_(True)
+        hidden, timestep, context, mask = self._inputs(batch=2)
+
+        model.disable_gradient_checkpointing()
+        plain = model(hidden, timestep, context, mask, return_dict=False)[0]
+        plain.square().mean().backward()
+        plain_grads = [parameter.grad.detach().clone() for parameter in model.layers[1].parameters()]
+        model.zero_grad(set_to_none=True)
+
+        model.enable_gradient_checkpointing()
+        with patch("moss_mmdit.torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as checkpoint_spy:
+            out = model(hidden, timestep, context, mask, return_dict=False)[0]
+            out.square().mean().backward()
+        self.assertEqual(checkpoint_spy.call_count, 1)
+        self.assertIs(checkpoint_spy.call_args.args[0], model.layers[1])
+        torch.testing.assert_close(out, plain, rtol=1e-5, atol=1e-5)
+        for expected, parameter in zip(plain_grads, model.layers[1].parameters(), strict=True):
+            torch.testing.assert_close(parameter.grad, expected, rtol=1e-5, atol=1e-5)
+
+    def test_lycoris_wrapper_trainable_adapter_is_not_frozen(self):
+        from moss_mmdit import _layer_is_frozen
+
+        layer = torch.nn.Linear(4, 4)
+        layer.requires_grad_(False)
+        self.assertTrue(_layer_is_frozen(layer))
+        wrapper = torch.nn.Linear(4, 4)
+        layer._lycoris_wrappers = [wrapper]
+        self.assertFalse(_layer_is_frozen(layer))
+        wrapper.requires_grad_(False)
+        self.assertTrue(_layer_is_frozen(layer))
+
+    def test_frozen_layer_with_grad_input_keeps_checkpoint(self):
+        model = tiny_moss_model(num_layers=2).train()
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
+        hidden, timestep, context, mask = self._inputs(requires_grad=True)
+
+        model.disable_gradient_checkpointing()
+        plain = model(hidden, timestep, context, mask, return_dict=False)[0]
+        plain.square().mean().backward()
+        plain_grad = hidden.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+        hidden.grad = None
+
+        model.enable_gradient_checkpointing()
+        with patch("moss_mmdit.torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as checkpoint_spy:
+            out = model(hidden, timestep, context, mask, return_dict=False)[0]
+            out.square().mean().backward()
+        self.assertEqual(checkpoint_spy.call_count, model.config.num_layers)
+        self.assertIsNotNone(hidden.grad)
+        torch.testing.assert_close(out, plain, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(hidden.grad, plain_grad, rtol=1e-5, atol=1e-5)
+
+
 class _FakeQuantLinear(torch.nn.Module):
     """模拟 bitsandbytes Linear4bit：按自身计算精度算，输出回到输入 dtype。"""
 
     def __init__(self, in_features: int, out_features: int, compute_dtype: torch.dtype):
         super().__init__()
         self.compute_dtype = compute_dtype
-        self._dense = torch.nn.Parameter(
-            torch.randn(out_features, in_features, dtype=compute_dtype), requires_grad=False
-        )
+        self._dense = torch.nn.Parameter(torch.randn(out_features, in_features, dtype=compute_dtype), requires_grad=False)
         # _weight_dtype 先读 quant_state.dtype；打包权重本身是 uint8。
-        self.weight = types.SimpleNamespace(
-            dtype=torch.uint8,
-            quant_state=types.SimpleNamespace(dtype=compute_dtype),
-        )
+        self.weight = types.SimpleNamespace(dtype=torch.uint8, quant_state=types.SimpleNamespace(dtype=compute_dtype))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(x.to(self.compute_dtype), self._dense).to(x.dtype)
@@ -556,6 +658,268 @@ class MossAttentionBackendTest(unittest.TestCase):
         with patch.dict(sys.modules, {"flash_attn": None}):
             with self.assertRaises(RuntimeError):
                 configure_attention_backend("flash")
+
+
+class CompiledOpsTest(unittest.TestCase):
+    """局部 torch.compile 融合：结果接近 eager，失败项回退 eager。"""
+
+    def tearDown(self):
+        import moss_mmdit
+
+        moss_mmdit.configure_compiled_ops(False)
+
+    def test_rotate_eager_matches_expanded_reference_bitwise(self):
+        import moss_mmdit
+
+        for dtype in (torch.float32, torch.bfloat16):
+            torch.manual_seed(5)
+            x = torch.randn(1, 4, 2, 8, dtype=dtype)
+            rope = torch.randn(1, 4, 8, dtype=dtype)
+            sin, cos = rope.chunk(2, -1)
+            sin_expanded = torch.cat((sin, sin), -1).unsqueeze(-2)
+            cos_expanded = torch.cat((cos, cos), -1).unsqueeze(-2)
+            a, b = x.chunk(2, -1)
+            expected = x * cos_expanded + torch.cat((-b, a), -1) * sin_expanded
+            actual = moss_mmdit._rotate_eager(x, rope)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_compiled_ops_match_eager_on_cuda(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA 不可用")
+        import moss_mmdit
+
+        hidden = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+        gate = torch.randn_like(hidden)
+        rope = torch.randn(1, 4, 8, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(1, 4, 2, 8, device="cuda", dtype=torch.bfloat16)
+        norm = moss_mmdit._RMSNorm(64).cuda()
+        norm_input = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+        moss_mmdit.configure_compiled_ops(True)
+        torch.testing.assert_close(moss_mmdit._situ(hidden, gate), moss_mmdit._situ_eager(hidden, gate), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(moss_mmdit._rotate(x, rope), moss_mmdit._rotate_eager(x, rope), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(norm(norm_input), moss_mmdit._rms_norm_eager(norm_input, norm.weight), rtol=2e-2, atol=2e-2)
+
+    def test_block_fusion_compiled_matches_eager_on_cuda(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA 不可用")
+        import moss_mmdit
+
+        torch.manual_seed(8)
+        norm = moss_mmdit._RMSNorm(64).cuda()
+        norm.weight.data = norm.weight.data.to(torch.bfloat16)
+        x = torch.randn(1, 4, 64, device="cuda", dtype=torch.float32)
+        scale = torch.randn(1, 64, device="cuda", dtype=torch.bfloat16) * 0.1
+        shift = torch.randn(1, 64, device="cuda", dtype=torch.bfloat16) * 0.1
+        delta = torch.randn(1, 4, 64, device="cuda", dtype=torch.bfloat16)
+        gate = torch.randn(1, 64, device="cuda", dtype=torch.bfloat16) * 0.1
+        moss_mmdit.configure_compiled_ops(True)
+        adaln = moss_mmdit._adaln_rmsnorm(norm, x, scale, shift, torch.bfloat16)
+        adaln_eager = moss_mmdit._adaln_rmsnorm_eager(x, norm.weight, 1 + scale, shift, torch.bfloat16)
+        torch.testing.assert_close(adaln, adaln_eager, rtol=1e-2, atol=1e-2)
+        gated = moss_mmdit._gated_residual_add(x, delta, gate)
+        gated_eager = moss_mmdit._gated_residual_add_eager(x, delta, gate)
+        torch.testing.assert_close(gated, gated_eager, rtol=0, atol=0)
+
+    def test_compile_failure_falls_back_to_eager(self):
+        import moss_mmdit
+
+        saved_ops = dict(moss_mmdit._COMPILED_OPS)
+        saved_failed = set(moss_mmdit._COMPILED_OPS_FAILED)
+        moss_mmdit._COMPILED_OPS.clear()
+        moss_mmdit._COMPILED_OPS_FAILED.clear()
+        hidden = torch.randn(2, 8)
+        gate = torch.randn(2, 8)
+        expected = moss_mmdit._situ_eager(hidden, gate)
+        try:
+            with patch.object(moss_mmdit.torch, "compile", side_effect=RuntimeError("compile unavailable")):
+                moss_mmdit.configure_compiled_ops(True)
+                actual = moss_mmdit._situ(hidden, gate)
+            self.assertIn("situ", moss_mmdit._COMPILED_OPS_FAILED)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        finally:
+            moss_mmdit._COMPILED_OPS.clear()
+            moss_mmdit._COMPILED_OPS.update(saved_ops)
+            moss_mmdit._COMPILED_OPS_FAILED.clear()
+            moss_mmdit._COMPILED_OPS_FAILED.update(saved_failed)
+            moss_mmdit.configure_compiled_ops(False)
+
+
+class BlockFusionTest(unittest.TestCase):
+    """AdaLN 与 gated residual 融合：eager 数值等价、hadamard 回退与编译失败回退。"""
+
+    def tearDown(self):
+        import moss_mmdit
+
+        moss_mmdit.configure_compiled_ops(False)
+        moss_mmdit.configure_fp16_fix("none")
+        moss_mmdit.configure_residual_rotation("none")
+
+    def test_eager_fusion_matches_unfused_formula(self):
+        import moss_mmdit
+
+        torch.manual_seed(11)
+        moss_mmdit.configure_compiled_ops(False)
+        cases = [
+            (torch.float32, torch.bfloat16, torch.bfloat16, torch.bfloat16, "fp32_residual"),
+            (torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.bfloat16, "none"),
+            (torch.float16, torch.float16, torch.float16, torch.float16, "none"),
+            (torch.float32, torch.bfloat16, torch.float16, torch.float16, "fp32_residual"),
+            (torch.float16, torch.bfloat16, torch.float16, torch.float16, "none"),
+        ]
+        for x_dtype, weight_dtype, mod_dtype, out_dtype, fix in cases:
+            with self.subTest(x_dtype=x_dtype, weight_dtype=weight_dtype, out_dtype=out_dtype, fix=fix):
+                moss_mmdit.configure_fp16_fix(fix)
+                norm = moss_mmdit._RMSNorm(64)
+                norm.weight.data = torch.randn(64).to(weight_dtype)
+                x = torch.randn(1, 4, 64).to(x_dtype) * 0.25
+                if fix == "fp32_residual":
+                    x = x.float()
+                scale = torch.randn(1, 64).to(mod_dtype) * 0.1
+                shift = torch.randn(1, 64).to(mod_dtype) * 0.1
+                expected = (moss_mmdit._rms_norm_input(norm, x) * (1 + scale[:, None]) + shift[:, None]).to(out_dtype)
+                actual = moss_mmdit._adaln_rmsnorm(norm, x, scale, shift, out_dtype)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                delta = torch.randn(1, 4, 64).to(out_dtype) * 0.25
+                gate = torch.randn(1, 64).to(mod_dtype) * 0.1
+                expected_gated = moss_mmdit._add_rotated_delta(x, delta * gate[:, None])
+                actual_gated = moss_mmdit._gated_residual_add(x, delta, gate)
+                torch.testing.assert_close(actual_gated, expected_gated, rtol=0, atol=0)
+
+    def test_rotation_fallback_matches_unfused_formula(self):
+        import moss_mmdit
+
+        torch.manual_seed(12)
+        moss_mmdit.configure_compiled_ops(False)
+        moss_mmdit.configure_fp16_fix("fp32_residual")
+        moss_mmdit.configure_residual_rotation("hadamard")
+        norm = moss_mmdit._RMSNorm(64)
+        norm.weight.data = norm.weight.data.to(torch.bfloat16)
+        x = torch.randn(1, 4, 64, dtype=torch.float32) * 0.25
+        scale = torch.randn(1, 64, dtype=torch.bfloat16) * 0.1
+        shift = torch.randn(1, 64, dtype=torch.bfloat16) * 0.1
+        expected = (moss_mmdit._rms_norm_input(norm, x) * (1 + scale[:, None]) + shift[:, None]).to(torch.bfloat16)
+        actual = moss_mmdit._adaln_rmsnorm(norm, x, scale, shift, torch.bfloat16)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        delta = torch.randn(1, 4, 64, dtype=torch.bfloat16) * 0.25
+        gate = torch.randn(1, 64, dtype=torch.bfloat16) * 0.1
+        expected_gated = moss_mmdit._add_rotated_delta(x, delta * gate[:, None])
+        actual_gated = moss_mmdit._gated_residual_add(x, delta, gate)
+        torch.testing.assert_close(actual_gated, expected_gated, rtol=0, atol=0)
+
+    def test_block_forward_matches_unfused_reference(self):
+        import moss_mmdit
+
+        torch.manual_seed(13)
+        moss_mmdit.configure_compiled_ops(False)
+        moss_mmdit.configure_fp16_fix("fp32_residual")
+        block = _make_fp16_main_block()
+        x = torch.randn(1, 4, 16, dtype=torch.float16) * 0.25
+        rope = torch.zeros(1, 4, 8, dtype=torch.float16)
+        modulation = torch.randn(1, 6, 16, dtype=torch.float16) * 0.1
+
+        def fake_attention(q, k, v, _rope_arg, _heads):
+            return torch.zeros_like(v)
+
+        with patch("moss_mmdit._attention", side_effect=fake_attention):
+            with torch.no_grad():
+                actual = block(x, rope, modulation)
+        with patch("moss_mmdit._attention", side_effect=fake_attention):
+            with torch.no_grad():
+                reference_x = x.float()
+                shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+                dtype = moss_mmdit._weight_dtype(block.proj["q"])
+                y = moss_mmdit._rms_norm_input(block.norm1, reference_x) * (1 + scale_a[:, None]) + shift_a[:, None]
+                y = y.to(dtype)
+                q = block.q_norm(block.proj["q"](y).unflatten(-1, (block.heads, -1))).flatten(2)
+                k = block.k_norm(block.proj["k"](y).unflatten(-1, (block.heads, -1))).flatten(2)
+                v = block.proj["v"](y)
+                attn_out = moss_mmdit._attention(q, k, v, rope, block.heads)
+                reference_x = moss_mmdit._add_rotated_delta(reference_x, block.proj["o"](attn_out) * gate_a[:, None])
+                y = moss_mmdit._rms_norm_input(block.norm2, reference_x) * (1 + scale_f[:, None]) + shift_f[:, None]
+                hidden, gate = block.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
+                reference = moss_mmdit._add_rotated_delta(reference_x, block.proj["ffn_down"](moss_mmdit._situ(hidden, gate)) * gate_f[:, None])
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def test_block_fusion_compile_options_and_failure_fallback(self):
+        import moss_mmdit
+
+        saved_ops = dict(moss_mmdit._COMPILED_OPS)
+        saved_failed = set(moss_mmdit._COMPILED_OPS_FAILED)
+        moss_mmdit._COMPILED_OPS.clear()
+        moss_mmdit._COMPILED_OPS_FAILED.clear()
+        torch.manual_seed(14)
+        x = torch.randn(1, 4, 64) * 0.25
+        delta = torch.randn(1, 4, 64) * 0.25
+        gate = torch.randn(1, 64) * 0.1
+        norm = moss_mmdit._RMSNorm(64)
+        scale = torch.randn(1, 64) * 0.1
+        shift = torch.randn(1, 64) * 0.1
+        recorded = []
+
+        def fake_compile(fn, **kwargs):
+            recorded.append(kwargs)
+            return fn
+
+        try:
+            with patch.object(moss_mmdit.torch, "compile", side_effect=fake_compile):
+                moss_mmdit.configure_compiled_ops(True)
+                gated = moss_mmdit._gated_residual_add(x, delta, gate)
+                adaln = moss_mmdit._adaln_rmsnorm(norm, x, scale, shift, torch.float32)
+            self.assertEqual(recorded[0]["options"], {"emulate_precision_casts": True})
+            self.assertTrue(recorded[0]["dynamic"])
+            self.assertNotIn("options", recorded[1])
+            torch.testing.assert_close(gated, moss_mmdit._gated_residual_add_eager(x, delta, gate), rtol=0, atol=0)
+            torch.testing.assert_close(adaln, moss_mmdit._adaln_rmsnorm_eager(x, norm.weight, 1 + scale, shift, torch.float32), rtol=0, atol=0)
+            moss_mmdit._COMPILED_OPS.clear()
+            moss_mmdit._COMPILED_OPS_FAILED.clear()
+
+            class _StopRecomputationError(Exception):
+                pass
+
+            def raise_control_exception(*_args):
+                raise _StopRecomputationError()
+
+            with patch.object(moss_mmdit.torch, "compile", return_value=raise_control_exception):
+                moss_mmdit.configure_compiled_ops(True)
+                with self.assertRaises(_StopRecomputationError):
+                    moss_mmdit._gated_residual_add(x, delta, gate)
+            self.assertIn("gated_residual_add", moss_mmdit._COMPILED_OPS)
+            self.assertNotIn("gated_residual_add", moss_mmdit._COMPILED_OPS_FAILED)
+            moss_mmdit._COMPILED_OPS.clear()
+            moss_mmdit._COMPILED_OPS_FAILED.clear()
+            moss_mmdit.configure_compiled_ops(True)
+            with patch.object(moss_mmdit.torch, "compile", side_effect=RuntimeError("compile unavailable")):
+                gated_fallback = moss_mmdit._gated_residual_add(x, delta, gate)
+                adaln_fallback = moss_mmdit._adaln_rmsnorm(norm, x, scale, shift, torch.float32)
+            self.assertIn("gated_residual_add", moss_mmdit._COMPILED_OPS_FAILED)
+            self.assertIn("adaln_rmsnorm:torch.float32", moss_mmdit._COMPILED_OPS_FAILED)
+            torch.testing.assert_close(gated_fallback, moss_mmdit._gated_residual_add_eager(x, delta, gate), rtol=0, atol=0)
+            torch.testing.assert_close(adaln_fallback, moss_mmdit._adaln_rmsnorm_eager(x, norm.weight, 1 + scale, shift, torch.float32), rtol=0, atol=0)
+        finally:
+            moss_mmdit._COMPILED_OPS.clear()
+            moss_mmdit._COMPILED_OPS.update(saved_ops)
+            moss_mmdit._COMPILED_OPS_FAILED.clear()
+            moss_mmdit._COMPILED_OPS_FAILED.update(saved_failed)
+            moss_mmdit.configure_compiled_ops(False)
+
+
+class RoPECacheTest(unittest.TestCase):
+    def test_rope_cache_reuses_matches_fresh_and_invalidates_on_apply(self):
+        import moss_mmdit
+
+        rope = moss_mmdit._RoPE(16, 10000.0)
+        first = rope(4, 4, 3, torch.device("cpu"))
+        second = rope(4, 4, 3, torch.device("cpu"))
+        self.assertIs(first, second)
+        fresh = moss_mmdit._RoPE(16, 10000.0)(4, 4, 3, torch.device("cpu"))
+        torch.testing.assert_close(first, fresh, rtol=0, atol=0)
+        other = rope(4, 4, 4, torch.device("cpu"))
+        self.assertIsNot(other, first)
+        batched = rope.forward_batch(4, 4, [2, 3], 4, torch.device("cpu"))
+        self.assertIs(batched, rope.forward_batch(4, 4, [2, 3], 4, torch.device("cpu")))
+        rope.to(torch.device("cpu"))
+        self.assertIsNot(rope(4, 4, 3, torch.device("cpu")), first)
+        torch.testing.assert_close(rope(4, 4, 3, torch.device("cpu")), fresh, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

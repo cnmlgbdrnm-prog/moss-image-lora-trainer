@@ -1,6 +1,6 @@
 # 04 LoRA 算法、目标拓扑与分层训练
 
-相关文件：`lib/moss_support.py`（拓扑扫描/分层规格）、`lib/moss_lora.py`（PEFT/LyCORIS 注入、参数组、导出、续训校验）、`lib/optimizer.py`（优化器/调度器/二阶矩修复）、`moss_train_network.py`（编排）。
+相关文件：`lib/moss_support.py`（拓扑扫描/分层规格）、`lib/moss_lora.py`（PEFT/LyCORIS 注入、参数组、导出、续训校验）、`lib/moss_peft_dora.py`（PEFT DoRA 行范数缓存与融合前向）、`lib/moss_lycoris_dora.py`（LyCORIS NF4 DoRA 旁路与行范数缓存）、`lib/moss_lycoris_fast.py`（LyCORIS LoCon/LoHa/LoKR/DyLoRA 融合 bypass）、`lib/optimizer.py`（优化器/调度器/二阶矩修复）、`moss_train_network.py`（编排）。
 
 ## 1. 可训练目标拓扑（固定契约）
 
@@ -24,19 +24,22 @@
 
 | 训练类型 | `algo` | `dora_wd` | 后端 | 说明 |
 |---|---|---|---|---|
-| LoRA | `lora` | false | PEFT | NF4 低显存路径的唯一实现 |
-| LoRA + DoRA | `lora` | true | LyCORIS | **只允许 BF16 底模** |
-| LoCon / +DoRA | `locon` | false/true | LyCORIS | MOSS 无卷积目标，效果等同 LoRA |
-| LoHa / +DoRA | `loha` | false/true | LyCORIS | |
-| LoKR / +DoRA | `lokr` | false/true | LyCORIS | |
-| DyLoRA | `dylora` | false | LyCORIS | `block_size` 默认 4（rank 可被 4 整除时）否则 1；可由 `network_args.block_size` 指定 |
+| LoRA | `lora` | false | PEFT | NF4 低显存路径；单适配器融合前向 |
+| LoRA + DoRA | `lora` | true | PEFT `use_dora` | NF4/BF16 均支持；导出 `lora_down`/`lora_up`/`alpha`/`dora_scale` |
+| LoCon | `locon` | false | LyCORIS | MOSS 无卷积目标，效果等同 LoRA |
+| LoCon + DoRA | `locon` | true | PEFT `use_dora` | MOSS 无卷积目标，等同 LoRA+DoRA |
+| LoHa | `loha` | false | LyCORIS | 融合 bypass |
+| LoHa + DoRA | `loha` | true | LyCORIS | NF4 走旁路等价 DoRA 与快速 bypass |
+| LoKR | `lokr` | false | LyCORIS | 融合 bypass，补齐 `self.scale` 缩放 |
+| LoKR + DoRA | `lokr` | true | LyCORIS | NF4 走旁路等价 DoRA 与快速 bypass |
+| DyLoRA | `dylora` | false | LyCORIS | `block_size` 默认 4（rank 可被 4 整除时）否则 1；按激活子秩重塑并用 torch CPU RNG 抽样 |
 
 通用校验（`_validate_network_args`）：
 
 - rank 为正整数。
 - alpha 为正有限且必须是整数（`alpha.is_integer()`）。
 - multiplier 为有限数；dropout 非负。
-- 未知 algo 报错；`dora_wd=true` 时 algo 必须在 `{lora, locon, loha, lokr}`；NF4 + DoRA 在入口、工厂两处都拒绝（原因：LyCORIS 对 `Linear4bit` 强制 bypass，DoRA 幅度分解会静默失效）。
+- 未知 algo 报错；`dora_wd=true` 时 algo 必须在 `{lora, locon, loha, lokr}`。`lora`/`locon` + DoRA 走 PEFT 原生 `use_dora`；`loha`/`lokr` + DoRA 走 LyCORIS，NF4 下由旁路公式补齐 DoRA 幅度分解，入口、工厂不再拒绝 NF4 + DoRA。
 
 ### PEFT 路径（`MossLoraNetwork`）
 
@@ -45,6 +48,8 @@
 - PEFT 的 `lora_A.weight` 形状 `[rank, in]` 对应 kohya `lora_down`，`lora_B.weight` `[out, rank]` 对应 `lora_up`，保存无需转置。
 - `scaling[default] = alpha / rank * multiplier`；分层 rank/alpha 覆盖时每层按自己的 alpha/rank 重算。
 - `apply_lora_dtype(dtype)` 只改适配器参数；NF4 底模是打包 uint8，禁止整网 `.to(dtype)`。
+- DoRA（`lora`/`locon`）用 PEFT `use_dora=True`，导出 `dora_scale`（fp32，`[out, 1]`）；`lib/moss_peft_dora.py` 按输出行分块统计 `||W + scaling·ΔW||` 并按参数版本缓存，无 dropout 时把缩放与底模加回融合进 `torch.addmm`，训练带 dropout 时按 PEFT 语义对 dropout 后输入再跑底模层而不是反量化后完整密集 `F.linear`。
+- 行范数缓存在 optimizer step、加载权重、切换 multiplier、`apply_lora_dtype` 与 `invalidate_runtime_cache()` 后失效，避免 bitsandbytes 原地更新参数绕过版本号。
 - 注入后立即用 `_lora_weights(module)` 校验每个目标的 `lora_A/B` 存在，并核对注入数量，避免训练中途才失败。
 
 ### LyCORIS 路径（`MossLycorisNetwork`）
@@ -53,6 +58,8 @@
 - 用 `_lycoris_target_override` 临时替换 `LycorisNetwork.TARGET_REPLACE_NAME` 等类级配置为 MOSS 的精确路径，并设置 `LORA_PREFIX = "lora_unet"`（无尾下划线）；退出上下文时恢复所有原值。
 - 根据生成的 `module.lora_name` 反查每个目标是否注入，缺失即报错。
 - `load_lora_weights` 读标准/历史键；DyLoRA 因 LyCORIS 的 `load_state_dict` 为空实现，由 `_load_dylora_state` 按 `block_size` 拆分 `lora_up`/`lora_down` 到 `up_list/down_list`。
+- NF4 底模显式启用 LyCORIS bypass，避免读取打包 uint8 底模权重；`lib/moss_lycoris_fast.py` 为 LoCon/LoHa/LoKR/DyLoRA 绑定融合前向（`addmm`、合并标量缩放、LoKR 直接两次 GEMM 并补齐 `self.scale`），rank dropout/tucker/自定义形态回退原路径。
+- `loha`/`lokr` + DoRA 使用 `lib/moss_lycoris_dora.py`：注入时恢复被 LyCORIS 迁到 CPU 的 `quant_state` 设备、重建 `dora_scale` 并缓存 `||W + D||`，NF4 bypass 前向拆成幅度乘与快速增量。
 - LyCORIS 后端 `multiplier` 恢复只支持 `1.0`（保存的是未缩放权重）。
 
 ## 3. 分层训练 / 锁层训练
@@ -77,7 +84,7 @@
 
 ### 3.2 逐层 rank/alpha 覆盖的限制与 clamp
 
-- 只有普通 LoRA（PEFT）支持逐层 rank/alpha；`create_moss_network` 在导入 LyCORIS 之前检查：若分层启用且算法不是 `lora`（或带 DoRA）且 `has_rank_alpha_override()` 为真，直接报错。
+- 只有普通 LoRA（PEFT，无 DoRA）支持逐层 rank/alpha；`create_moss_network` 在导入 LyCORIS 之前检查：若分层启用且算法不是 `lora` 或带 DoRA 且 `has_rank_alpha_override()` 为真，直接报错。
 - 显存守卫可能把全局 rank 降级；入口在守卫后解析 spec，并调用 `spec.clamp_ranks(effective_rank)`：
   - `ranks[i] > effective_rank` 时改为 effective_rank。
   - 若该层 `alphas[i] > 0`（显式覆盖），按 `new_rank / old_rank` 同比例缩放 alpha 以保持该层 `alpha/rank` 缩放不变。
@@ -114,11 +121,12 @@ PEFT `lora_state_dict()` 键：
 lora_unet_<path with . -> _>.lora_down.weight
 lora_unet_<path with . -> _>.lora_up.weight
 lora_unet_<path with . -> _>.alpha
+lora_unet_<path with . -> _>.dora_scale   # DoRA 时
 ```
 
-例：`layers.0.proj.q` → `lora_unet_layers_0_proj_q.lora_down.weight`。`alpha` 值取该层生效 alpha（全局或分层覆盖）。
+例：`layers.0.proj.q` → `lora_unet_layers_0_proj_q.lora_down.weight`。`alpha` 值取该层生效 alpha（全局或分层覆盖）；DoRA 的 `dora_scale` 保持 fp32（形状 `[out, 1]`）。
 
-LyCORIS `lora_state_dict()` 直接导出 `network.state_dict()` 中的张量键，固定使用 `lora_unet_` 前缀。
+LyCORIS `lora_state_dict()` 直接导出 `network.state_dict()` 中的张量键，固定使用 `lora_unet_` 前缀；DoRA 同样导出 fp32 `dora_scale`。
 
 ### Safetensors metadata（`_lora_metadata`）
 
@@ -147,7 +155,7 @@ LyCORIS `lora_state_dict()` 直接导出 `network.state_dict()` 中的张量键�
 - `pagedadamw8bit`/`paged_adamw8bit`：`bnb.optim.PagedAdamW8bit`，稳定参数 `min_8bit_size=262144`，优先 `block_wise=True`，旧 bnb 不接受该参数时去掉；失败回退 AdamW8bit/AdamW
 - `lion`/`lion8bit`/`pagedlion8bit`：bnb 或 lion_pytorch，逐级回退
 - `adafactor`：transformers Adafactor（固定 `scale_parameter=False, relative_step=False, warmup_init=False`），失败回退 AdamW
-- `muon`：`pytorch_optimizer.Muon`；用 `build_muon_param_groups` 把 2D 矩阵参数标 `use_muon=True`，1D/标量/高维标 `use_muon=False`（Muon 内部 AdamW 分支），并保留原参数组的 lr/weight_decay/group_name。依赖缺失直接 RuntimeError（不回退）
+- `muon`：CUDA 上优先使用 `lib.batched_muon.BatchedMuon`（按形状分组批量 bf16 Newton-Schulz，非 CUDA/混合精度/非矩阵组回退父类），否则 `pytorch_optimizer.Muon`；用 `build_muon_param_groups` 把 2D 矩阵参数标 `use_muon=True`，1D/标量/高维标 `use_muon=False`（Muon 内部 AdamW 分支），并保留原参数组的 lr/weight_decay/group_name。依赖缺失直接 RuntimeError（不回退）
 - `came`：`pytorch_optimizer.CAME`，LoRA 稳定 `betas=(0.9, 0.999, 0.99)`（避免默认 beta3=0.9999 放大第一次更新），失败回退 AdamW
 - `prodigy`：`prodigyopt.Prodigy(decouple=True, use_bias_correction=True)`，依赖缺失直接报错
 - `dadaptation`/`dadaptadam`：`DAdaptAdam(decouple=True)`，缺失报错
@@ -179,6 +187,9 @@ LyCORIS `lora_state_dict()` 直接导出 `network.state_dict()` 中的张量键�
 ## 6. 测试覆盖
 
 - `test_moss_support.py`：拓扑扫描计数/未知 Linear 报错/缺层报错、分层解析全字段与边界/NaN/计数、只锁 lr=0、rank=0 不锁、rank clamp 与 alpha 同比例、分层优化器兼容性预检。
-- `test_moss_lora.py`：默认/含根组注入数量、零初始化恒等、kohya 导出可重建、新旧键兼容、不完整标准键不混用旧键、续训键/alpha/形状校验、分层锁层/rank/alpha/lr 组、LyCORIS 拒绝逐层 rank、续训 lr 倍率与调度进度、Plateau/旧检查点、分层预检在加载模型前拒绝。
+- `test_moss_lora.py`：默认/含根组注入数量、零初始化恒等、kohya 导出可重建、新旧键兼容、不完整标准键不混用旧键、续训键/alpha/形状校验、分层锁层/rank/alpha/lr 组、LyCORIS 拒绝逐层 rank、续训 lr 倍率与调度进度、Plateau/旧检查点、分层预检在加载模型前拒绝、PEFT/DoRA 快速前向。
+- `test_moss_peft_dora.py`：PEFT DoRA 融合前向与参考实现等价（dropout/评估）、multiplier、行范数缓存复用与各失效点。
+- `test_moss_lycoris_dora.py`：LyCORIS NF4 DoRA 旁路注入、quant_state 设备恢复与范数缓存。
+- `test_moss_lycoris_fast.py`：LoCon/LoHa/LoKR/DyLoRA 快速 bypass 数值与梯度等价、LoKR `self.scale`、回退路径、DyLoRA RNG、NF4 DoRA 非单位缩放。
 - `test_moss_optimizer_state_repair.py`：uint8 二阶矩零码修复的各分支与分页状态。
 - `test_moss_train_network.py`：分层参数分组的端到端、rank clamp 告警、续训拒绝解锁层/改变组名、每次更新后与续训后修复二阶矩。

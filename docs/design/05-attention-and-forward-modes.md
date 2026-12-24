@@ -139,7 +139,9 @@ for layer in layers:
 ## 5. 检查点、激活卸载与 swap 的交互
 
 - `enable_gradient_checkpointing()` 仅设标志；forward 在 `self.training and self.gradient_checkpointing` 时对每个 block 使用 `checkpoint(layer, x, rope, modulation [, full_mask], use_reentrant=False)`，skip_layers 分支不包。
-- `enable_activation_offload(enabled, pin_memory=True)` 时在 checkpoint 外层加 `torch.autograd.graph.save_on_cpu(pin_memory=True)`；未开 checkpoint 时不生效（入口会告警）。
+- `enable_activation_offload(enabled, pin_memory=True)` 时 checkpoint 外层使用 `activation_offload_context` 异步 pinned CPU 往返（大张量单槽 lookahead 预取，小张量留 GPU）；未开 checkpoint 时不生效（入口会告警）。
+- 冻结且输入不要求梯度的 block 跳过 checkpoint 直接 no_grad 前向；冻结判定识别 LyCORIS 包装器内的可训练适配器。
+- CUDA bf16/fp16 下 `configure_compiled_ops` 用 `torch.compile(dynamic=True)` 融合 `_situ`、RoPE `_rotate`、RMSNorm、AdaLN 调制与 gated residual add；gated add 保持 bf16 中间舍入，逐项失败回退 eager。
 - block swap 的 `wait_for_block`/`submit_move_blocks` 在每层 forward 前后执行；swap 激活时 `skip_layers` 被清空；详见 03。
 - `load_training_state_dict(state_dict, prefix="")` 严格 `strict=True` 加载整模权重（带可选前缀），不做静默丢键。
 

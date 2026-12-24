@@ -10,6 +10,8 @@
   3) `MossLatentDataset`：复用 `ImageCaptionDataset` 的样本、分桶与 caption
      语义，只从缓存读 latent，训练期不再解码图片，并把分桶键委托给基础数据集。
 输入输出：caption / 图片路径 → torch 张量；缓存目录 + 指纹 → 可复用的 npz 集合。
+      文本缓存与 latent 数据集带字节上限的 LRU 内存缓存，并缓存图片分辨率/原始
+      caption 文本（按文件 mtime/size 失效），避免每步重复读 npz 与文件头。
 依赖：numpy、torch、Pillow（仅读图片尺寸）、`lib.dataset` 的既有数据集语义。
 副作用：写磁盘缓存（`.tmp` + `os.replace`）；损坏缓存会先删除再重算；不修改
 源图片或模型权重。
@@ -22,6 +24,7 @@ import json
 import os
 import random
 import zipfile
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -33,7 +36,13 @@ from lib.dataset import ImageCaptionDataset, _find_caption
 MOSS_TEXT_CACHE_TEMPLATE_VERSION = "moss-v1"
 # v2：缓存改为规范朝向 + 中心裁剪（v1 把 flip/random_crop 的随机结果烘进了 latent）。
 MOSS_LATENT_CACHE_TEMPLATE_VERSION = "moss-v2"
+TEXT_CACHE_MEMORY_BYTES = 64 * 1024 * 1024
+LATENT_DATASET_MEMORY_BYTES = 128 * 1024 * 1024
 _CORRUPT_ERRORS = (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile)
+
+
+def _tensor_bytes(tensor: torch.Tensor) -> int:
+    return int(tensor.numel() * tensor.element_size())
 
 
 def _sha16(value: str) -> str:
@@ -46,6 +55,9 @@ class MossTextCache:
     def __init__(self, cache_dir: str, fingerprint: str):
         self.cache_dir = os.path.abspath(cache_dir)
         self.fingerprint = str(fingerprint)
+        self._memory: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._memory_bytes = 0
+        self._memory_limit_bytes = TEXT_CACHE_MEMORY_BYTES
         os.makedirs(self.cache_dir, exist_ok=True)
         self._fingerprint_path = os.path.join(self.cache_dir, "fingerprint.json")
         if not self.is_valid():
@@ -53,6 +65,8 @@ class MossTextCache:
             self.write_fingerprint()
 
     def _clear_npz(self) -> None:
+        self._memory.clear()
+        self._memory_bytes = 0
         for name in os.listdir(self.cache_dir):
             if name.endswith(".npz"):
                 try:
@@ -81,7 +95,24 @@ class MossTextCache:
     def has(self, caption: str) -> bool:
         return os.path.isfile(self._path_for(caption))
 
-    def get(self, caption: str, device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    def _remember(self, caption: str, embeds: torch.Tensor, mask: torch.Tensor) -> None:
+        entry_bytes = _tensor_bytes(embeds) + _tensor_bytes(mask)
+        if entry_bytes > self._memory_limit_bytes:
+            return
+        previous = self._memory.pop(caption, None)
+        if previous is not None:
+            self._memory_bytes -= _tensor_bytes(previous[0]) + _tensor_bytes(previous[1])
+        self._memory[caption] = (embeds, mask)
+        self._memory_bytes += entry_bytes
+        while self._memory_bytes > self._memory_limit_bytes and self._memory:
+            _, evicted = self._memory.popitem(last=False)
+            self._memory_bytes -= _tensor_bytes(evicted[0]) + _tensor_bytes(evicted[1])
+
+    def _load_cpu(self, caption: str) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = self._memory.get(caption)
+        if cached is not None:
+            self._memory.move_to_end(caption)
+            return cached
         path = self._path_for(caption)
         try:
             with np.load(path) as data:
@@ -94,7 +125,22 @@ class MossTextCache:
                 except OSError:
                     pass
             raise KeyError(f"文本缓存缺失或损坏: {caption!r}") from error
-        return (embeds.unsqueeze(0).to(device=device, dtype=dtype), mask.unsqueeze(0).to(device=device, dtype=torch.bool))
+        embeds = embeds.to(dtype=torch.float32)
+        mask = mask.to(dtype=torch.bool)
+        self._remember(caption, embeds, mask)
+        return embeds, mask
+
+    def get(self, caption: str, device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        embeds, mask = self._load_cpu(caption)
+        return (embeds.unsqueeze(0).to(device=device, dtype=dtype, copy=True), mask.unsqueeze(0).to(device=device, dtype=torch.bool, copy=True))
+
+    def get_valid(self, caption: str, device, dtype: torch.dtype) -> tuple[torch.Tensor, int]:
+        """返回去掉 padding 的有效 token 嵌入与长度；mask 索引在 CPU 侧完成，避免 GPU 同步。"""
+        embeds, mask = self._load_cpu(caption)
+        if int(mask.shape[0]) != int(embeds.shape[0]):
+            raise KeyError(f"文本缓存 mask 与 embeds 长度不一致: {caption!r}")
+        valid = embeds[mask]
+        return valid.to(device=device, dtype=dtype), int(valid.shape[0])
 
     def save(self, caption: str, embeds: torch.Tensor, mask: torch.Tensor) -> None:
         path = self._path_for(caption)
@@ -102,6 +148,9 @@ class MossTextCache:
         with open(tmp_path, "wb") as handle:
             np.savez(handle, embeds=embeds.detach().float().cpu().numpy(), mask=mask.detach().to(torch.bool).cpu().numpy())
         os.replace(tmp_path, path)
+        previous = self._memory.pop(caption, None)
+        if previous is not None:
+            self._memory_bytes -= _tensor_bytes(previous[0]) + _tensor_bytes(previous[1])
 
     def precache(self, captions: list[str], encoder, progress_label: str = "text cache", progress_every: int = 20) -> dict[str, int]:
         """编码缺失 caption；encoder(prompts) -> (embeds, mask)。"""
@@ -315,6 +364,11 @@ class MossLatentDataset(Dataset):
     def __init__(self, base: ImageCaptionDataset, cache: MossLatentCache):
         self.base = base
         self.cache = cache
+        self._latent_memory: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._latent_memory_bytes = 0
+        self._latent_memory_limit_bytes = LATENT_DATASET_MEMORY_BYTES
+        self._resolution_cache: dict[tuple[str, int, int], tuple[int, int]] = {}
+        self._caption_cache: dict[tuple[str, str, int, int], str] = {}
 
     def __len__(self) -> int:
         return len(self.base)
@@ -323,8 +377,60 @@ class MossLatentDataset(Dataset):
         """把 bucket 查询委托给基础数据集，供 BucketBatchSampler 分组。"""
         return self.base.bucket_key_for_index(idx)
 
+    def _resolution_for(self, sample) -> tuple[int, int]:
+        if not self.base.buckets:
+            return self.base.resolution, self.base.resolution_h
+        try:
+            stat = os.stat(sample.image_path)
+        except OSError:
+            return _target_resolution(self.base, sample.image_path)
+        key = (sample.image_path, stat.st_mtime_ns, stat.st_size)
+        cached = self._resolution_cache.get(key)
+        if cached is None:
+            cached = _target_resolution(self.base, sample.image_path)
+            self._resolution_cache[key] = cached
+        return cached
+
+    def _raw_caption_for(self, sample) -> str:
+        caption_path = os.path.splitext(sample.image_path)[0] + sample.source.caption_extension
+        try:
+            stat = os.stat(caption_path)
+            key = (sample.image_path, sample.source.caption_extension, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            key = (sample.image_path, sample.source.caption_extension, -1, -1)
+        cached = self._caption_cache.get(key)
+        if cached is None:
+            cached = _find_caption(sample.image_path, sample.source.caption_extension)
+            self._caption_cache[key] = cached
+        return cached
+
+    def _remember_latent(self, path: str, latent: torch.Tensor) -> None:
+        entry_bytes = _tensor_bytes(latent)
+        if entry_bytes > self._latent_memory_limit_bytes:
+            return
+        previous = self._latent_memory.pop(path, None)
+        if previous is not None:
+            self._latent_memory_bytes -= _tensor_bytes(previous)
+        self._latent_memory[path] = latent
+        self._latent_memory_bytes += entry_bytes
+        while self._latent_memory_bytes > self._latent_memory_limit_bytes and self._latent_memory:
+            _, evicted = self._latent_memory.popitem(last=False)
+            self._latent_memory_bytes -= _tensor_bytes(evicted)
+
+    def _latent_for(self, sample, target_w: int, target_h: int):
+        path = self.cache.path_for(sample.image_path, target_w, target_h, sample.source.id)
+        cached = self._latent_memory.get(path)
+        if cached is not None:
+            self._latent_memory.move_to_end(path)
+            return cached
+        latent = self.cache.get(sample.image_path, target_w, target_h, sample.source.id)
+        if latent is None:
+            return None
+        self._remember_latent(path, latent)
+        return latent
+
     def _caption_for(self, sample) -> str:
-        caption = _find_caption(sample.image_path, sample.source.caption_extension)
+        caption = self._raw_caption_for(sample)
         if not caption:
             caption = sample.source.class_tokens
         if sample.source.caption_prefix:
@@ -348,8 +454,8 @@ class MossLatentDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         sample = self.base.samples[idx]
-        target_w, target_h = _target_resolution(self.base, sample.image_path)
-        latent = self.cache.get(sample.image_path, target_w, target_h, sample.source.id)
+        target_w, target_h = self._resolution_for(sample)
+        latent = self._latent_for(sample, target_w, target_h)
         if latent is None:
             raise KeyError(f"latent 缓存缺失: {sample.image_path} @ {target_w}x{target_h}；请先运行预缓存")
         if self.base.flip_aug and random.random() < 0.5:

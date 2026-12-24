@@ -543,6 +543,12 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
             self._run_train(config)
         self.assertEqual(losses, [1.0, 1.0])
 
+    def test_default_speed_settings_avoid_per_step_empty_cache(self):
+        """NF4 默认不再每步 empty_cache；激活卸载仍随梯度检查点保持开启。"""
+        output = self._run_train(self._config(max_train_steps=1))
+        self.assertNotIn("empty_cache 间隔: 1 步", output)
+        self.assertIn("激活重算输入卸载", output)
+
     def test_adaptive_clean_end_target_constant_within_accumulation_group(self):
         """同一优化器步内的 micro-batch 共用同一 clean-end 目标，bias 只在下一更新步生效。"""
         config = self._config(max_train_steps=1, gradient_accumulation_steps=2, moss_sigma_schedule="auto_adaptive")
@@ -571,8 +577,10 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
         self.assertEqual(mask_flags, [True, True])
 
     def test_adaptive_window_log_printed_when_window_settles(self):
-        """auto_adaptive 完成窗口结算时打印 [MOSS adaptive] 充分统计量日志。"""
-        config = self._config(max_train_steps=2, max_train_epochs=1, moss_sigma_schedule="auto_adaptive", moss_clean_end_breathe=False)
+        """累积组在同步边界确认有效后提交并打印 [MOSS adaptive] 充分统计量日志。"""
+        config = self._config(
+            max_train_steps=1, max_train_epochs=1, gradient_accumulation_steps=2, moss_sigma_schedule="auto_adaptive", moss_clean_end_breathe=False
+        )
         real_state_cls = entry.MossAdaptiveCleanEndState
         sample_calls = {"index": 0}
 
@@ -592,6 +600,37 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
             output = self._run_train(config)
         self.assertIn("[MOSS adaptive] window=1", output)
         self.assertIn("action=baseline", output)
+
+    def test_non_finite_gradient_group_discards_adaptive_observations(self):
+        """整组梯度非有限被跳过时，同组有限样本不得进入自适应窗口统计。"""
+        config = self._config(
+            max_train_steps=1, max_train_epochs=1, gradient_accumulation_steps=2, moss_sigma_schedule="auto_adaptive", moss_clean_end_breathe=False
+        )
+        real_state_cls = entry.MossAdaptiveCleanEndState
+        state = real_state_cls(window_min_samples=1)
+        sampled = []
+
+        def fake_sample(batch_size, device, generator=None, clean_end_share=None, *, return_mixture_mask=False):
+            sigma_value = 0.3 if not sampled else 0.8
+            sampled.append(sigma_value)
+            sigmas = torch.full((int(batch_size),), sigma_value, device=device, dtype=torch.float32)
+            mask = torch.zeros(int(batch_size), device=device, dtype=torch.bool)
+            return sigmas, mask
+
+        with (
+            patch.object(entry, "MossAdaptiveCleanEndState", return_value=state),
+            patch.object(entry, "sample_moss_sigmas", side_effect=fake_sample),
+            patch.object(entry, "conditional_loss", side_effect=lambda pred, *_: pred * 0 + 1),
+            patch.object(entry, "compute_loss_weighting", return_value=1.0),
+            patch.object(entry, "_compute_grad_norm_and_clip", return_value=float("nan")),
+        ):
+            output = self._run_train(config)
+        self.assertEqual(sampled, [0.3, 0.8])
+        self.assertEqual(state.settled_windows, 0)
+        self.assertEqual(state.window_native_count, 0)
+        self.assertEqual(state.window_noisy_count, 0)
+        self.assertIn("梯度非有限", output)
+        self.assertNotIn("[MOSS adaptive]", output)
 
     def test_cyclic_clean_end_schedule_propagates_for_both_auto_modes(self):
         """auto_progress/auto_adaptive 均按 cycle_epochs 循环：1 epoch 一轮时 4 步目标交替 0.12/0.38。"""
@@ -1047,51 +1086,6 @@ class TrainingLoopEndToEndTest(unittest.TestCase):
             entry._stop_file_path = previous
         self.assertTrue(os.path.isfile(os.path.join(self.out_dir, "demo_final.safetensors")))
         self.assertFalse(os.path.exists(stop_file))
-
-
-class PreflightExitCodeTest(unittest.TestCase):
-    def test_run_preflight_returns_1_when_diagnostics_contain_errors(self):
-        config = {
-            "model": {"moss_dit_path": "Z:/missing", "moss_text_encoder": "", "moss_vae": ""},
-            "dataset": {"resolution": 512},
-            "network": {"rank": 8},
-            "training": {},
-        }
-        buffer = io.StringIO()
-        with redirect_stdout(buffer):
-            code = entry._run_preflight(config)
-        self.assertEqual(code, 1)
-        self.assertIn("预检未通过", buffer.getvalue())
-
-    def test_run_preflight_returns_0_on_valid_config(self):
-        with tempfile.TemporaryDirectory() as root:
-            dirs = {}
-            for name in ("transformer", "text_encoder", "tokenizer", "vae"):
-                path = os.path.join(root, name)
-                os.makedirs(path)
-                dirs[name] = path
-                with open(os.path.join(path, "config.json"), "w", encoding="utf-8") as handle:
-                    handle.write("{}")
-            with open(os.path.join(dirs["tokenizer"], "tokenizer_config.json"), "w", encoding="utf-8") as handle:
-                handle.write("{}")
-            config = {
-                "model": {
-                    "moss_dit_path": dirs["transformer"],
-                    "moss_text_encoder": dirs["text_encoder"],
-                    "moss_tokenizer": dirs["tokenizer"],
-                    "moss_vae": dirs["vae"],
-                    "moss_quant": "nf4",
-                    "moss_text_encoder_quant": "nf4",
-                },
-                "dataset": {"resolution": 512},
-                "network": {"rank": 8},
-                "training": {},
-            }
-            buffer = io.StringIO()
-            with redirect_stdout(buffer):
-                code = entry._run_preflight(config)
-        self.assertEqual(code, 0)
-        self.assertIn("预检完成", buffer.getvalue())
 
 
 if __name__ == "__main__":

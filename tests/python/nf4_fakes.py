@@ -28,11 +28,7 @@ def _snapshot_bnb_modules():
     """
     global _SAVED_MODULES
     if _SAVED_MODULES is None:
-        _SAVED_MODULES = {
-            name: module
-            for name, module in sys.modules.items()
-            if name == "bitsandbytes" or name.startswith("bitsandbytes.")
-        }
+        _SAVED_MODULES = {name: module for name, module in sys.modules.items() if name == "bitsandbytes" or name.startswith("bitsandbytes.")}
 
 
 def install_fake_bnb():
@@ -65,8 +61,7 @@ def remove_fake_bnb():
     _SAVED_MODULES = None
 
 
-def _fake_quantize_4bit(weight, blocksize=None, compress_statistics=False,
-                        quant_type="fp4", quant_storage=torch.uint8):
+def _fake_quantize_4bit(weight, blocksize=None, compress_statistics=False, quant_type="fp4", quant_storage=torch.uint8):
     """假 quantize_4bit：占位码 + 记录 shape 的 FakeQuantState。"""
     return torch.zeros(4, dtype=torch.uint8), FakeQuantState(shape=tuple(weight.shape))
 
@@ -79,9 +74,18 @@ class FakeParams4bit(torch.nn.Parameter):
     else 分支一致,见 modules.py:341-356)。
     """
 
-    def __new__(cls, data=None, requires_grad=False, quant_state=None, blocksize=None,
-                compress_statistics=True, quant_type="fp4", quant_storage=torch.uint8,
-                module=None, bnb_quantized=False):
+    def __new__(
+        cls,
+        data=None,
+        requires_grad=False,
+        quant_state=None,
+        blocksize=None,
+        compress_statistics=True,
+        quant_type="fp4",
+        quant_storage=torch.uint8,
+        module=None,
+        bnb_quantized=False,
+    ):
         if data is None:
             data = torch.empty(0)
         self = super().__new__(cls, data, requires_grad=requires_grad)
@@ -103,9 +107,14 @@ class FakeParams4bit(torch.nn.Parameter):
             self.quant_state.to(device)
         data = self.data.to(device, *args, **kwargs)
         out = FakeParams4bit(
-            data, requires_grad=self.requires_grad, quant_state=self.quant_state,
-            blocksize=self.blocksize, compress_statistics=self.compress_statistics,
-            quant_type=self.quant_type, quant_storage=self.quant_storage, bnb_quantized=True,
+            data,
+            requires_grad=self.requires_grad,
+            quant_state=self.quant_state,
+            blocksize=self.blocksize,
+            compress_statistics=self.compress_statistics,
+            quant_type=self.quant_type,
+            quant_storage=self.quant_storage,
+            bnb_quantized=True,
         )
         return out
 
@@ -134,18 +143,11 @@ class FakeQuantState:
         # 布局(qs key 为裸 bitsandbytes__nf4)真实 bnb 会拒收,让 fake 同样拒绝
         # 以拦住布局回归。
         if "quant_state.bitsandbytes__nf4" not in qs_dict:
-            raise ValueError(
-                "quant_state 键布局不合法:缺少 'quant_state.bitsandbytes__nf4'" +
-                f" (收到: {sorted(qs_dict)})"
-            )
+            raise ValueError("quant_state 键布局不合法:缺少 'quant_state.bitsandbytes__nf4'" + f" (收到: {sorted(qs_dict)})")
         return cls(shape=(4, 4))
 
     def as_dict(self, packed=False):
-        return {
-            "absmax": self.absmax,
-            "quant_map": self.code,
-            "quant_state.bitsandbytes__nf4": torch.zeros(2, dtype=torch.int64),
-        }
+        return {"absmax": self.absmax, "quant_map": self.code, "quant_state.bitsandbytes__nf4": torch.zeros(2, dtype=torch.int64)}
 
 
 class FakeLinear4bit(torch.nn.Module):
@@ -156,15 +158,19 @@ class FakeLinear4bit(torch.nn.Module):
     FakeParams4bit,保证 is_params4bit_weight 特征命中。
     """
 
-    def __init__(self, in_features, out_features, bias=False, compute_dtype=None,
-                 compress_statistics=True, quant_type="nf4", quant_storage=torch.uint8, **kwargs):
+    def __init__(
+        self, in_features, out_features, bias=False, compute_dtype=None, compress_statistics=True, quant_type="nf4", quant_storage=torch.uint8, **kwargs
+    ):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.weight = FakeParams4bit(
             torch.randn(out_features, in_features, dtype=torch.bfloat16),
             quant_state=FakeQuantState(shape=(out_features, in_features)),
-            blocksize=64, quant_type="nf4", quant_storage=torch.uint8, bnb_quantized=True,
+            blocksize=64,
+            quant_type="nf4",
+            quant_storage=torch.uint8,
+            bnb_quantized=True,
         )
 
     def forward(self, x):
